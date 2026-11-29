@@ -1,0 +1,18 @@
+[Unit]
+Description=Atena Sync daemon (sync local-first PC<->Android)
+Documentation=https://github.com/Pilha-DS/Atena-Connections/tree/main/atena-sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/atena-sync
+# Ajustes por usuario (ATENA_SYNC_TOKEN, ATENA_SYNC_HUB_URL, portas, ...).
+EnvironmentFile=-%h/.config/atena-sync/env
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

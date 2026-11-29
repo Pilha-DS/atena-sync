@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+#
+# atena-sync-console - acompanha o log do daemon no terminal.
+#
+set -euo pipefail
+
+APP="atena-sync"
+
+if [[ -d /run/systemd/system ]] && systemctl --user cat "$APP.service" >/dev/null 2>&1; then
+    exec journalctl --user -u "$APP" -f -n 200 --no-pager
+fi
+
+LOG="$HOME/.local/share/$APP/daemon.log"
+[[ -f "$LOG" ]] || { printf 'log nao encontrado em %s\n' "$LOG" >&2; exit 1; }
+exec tail -n 200 -f "$LOG"

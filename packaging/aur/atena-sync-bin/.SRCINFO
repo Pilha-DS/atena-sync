@@ -1,0 +1,34 @@
+pkgbase = atena-sync-bin
+	pkgdesc = Sync local-first PC<->Android com rede privada (AP) opcional
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/Pilha-DS/Atena-Connections
+	install = atena-sync.install
+	arch = x86_64
+	license = GPL-3.0-or-later
+	depends = bash
+	depends = curl
+	depends = fontconfig
+	depends = freetype2
+	depends = java-runtime>=21
+	depends = libglvnd
+	depends = libx11
+	depends = libxext
+	depends = libxi
+	depends = libxrender
+	depends = libxtst
+	optdepends = hostapd: hospedar o AP privado no PC
+	optdepends = dnsmasq: DHCP e DNS para quem entra no AP
+	optdepends = iw: criar e remover a interface atena-ap
+	optdepends = iptables: NAT e forward do AP
+	optdepends = networkmanager: manter a interface atena-* fora do NM
+	provides = atena-sync
+	conflicts = atena-sync
+	conflicts = atena-sync-git
+	options = !strip
+	options = !debug
+	backup = etc/NetworkManager/conf.d/99-atena-ap.conf
+	source = atena-sync-0.1.0-x86_64.tar.zst::https://github.com/Pilha-DS/Atena-Connections/releases/download/v0.1.0/atena-sync-0.1.0-x86_64.tar.zst
+	sha256sums = COLE_O_SHA256_DO_TARBALL
+
+pkgname = atena-sync-bin

@@ -1,0 +1,95 @@
+# Maintainer: Seu Nome <voce@exemplo.com>
+#
+# Pacote binario: usa o tarball pronto publicado em cada release.
+# Os assets sao gerados por ../release.sh (tarball + SHA256SUMS).
+
+pkgname=atena-sync-bin
+pkgver=0.1.0
+pkgrel=2
+pkgdesc='Sync local-first PC<->Android com rede privada (AP) opcional'
+arch=('x86_64')
+url='https://github.com/Pilha-DS/Atena-Connections'
+license=('GPL-3.0-or-later')
+
+# java-runtime>=21 fara o pacote trazer um JRE completo (interface grafica).
+# As libs abaixo cobrem o runtime do jpackage e o Skiko (Compose Desktop).
+depends=(
+    'bash'
+    'curl'
+    'fontconfig'
+    'freetype2'
+    'java-runtime>=21'
+    'libglvnd'
+    'libx11'
+    'libxext'
+    'libxi'
+    'libxrender'
+    'libxtst'
+    'wl-clipboard'
+)
+optdepends=(
+    'xclip: sincronizar o clipboard em sessao X11'
+    'hostapd: hospedar o AP privado no PC'
+    'dnsmasq: DHCP e DNS para quem entra no AP'
+    'iw: criar e remover a interface atena-ap'
+    'iptables: NAT e forward do AP'
+    'networkmanager: manter a interface atena-* fora do NM'
+)
+provides=('atena-sync')
+conflicts=('atena-sync' 'atena-sync-git')
+backup=('etc/NetworkManager/conf.d/99-atena-ap.conf')
+install=atena-sync.install
+# Binarios vem prontos do upstream: evitar strip/elficacao do launcher.
+options=(!strip !debug)
+
+source=("atena-sync-$pkgver-x86_64.tar.zst::$url/releases/download/v$pkgver/atena-sync-$pkgver-x86_64.tar.zst")
+sha256sums=('COLE_O_SHA256_DO_TARBALL')
+
+package() {
+    local root="$srcdir/atena-sync-$pkgver"
+
+    install -dm755 \
+        "$pkgdir/usr/bin" \
+        "$pkgdir/usr/lib" \
+        "$pkgdir/usr/lib/systemd/user" \
+        "$pkgdir/usr/share/applications" \
+        "$pkgdir/usr/share/licenses/$pkgname" \
+        "$pkgdir/etc/NetworkManager/conf.d"
+
+    # Daemon: installDist (bin/ + lib/, usa o java do sistema).
+    cp -a "$root/daemon" "$pkgdir/usr/lib/atena-sync"
+    # GUI: jpackage createDistributable (leva o runtime proprio).
+    cp -a "$root/gui" "$pkgdir/usr/lib/atena-sync-ui"
+
+    ln -s ../lib/atena-sync/bin/atena-sync "$pkgdir/usr/bin/atena-sync"
+    install -Dm755 "$root/atena-sync-ui" "$pkgdir/usr/bin/atena-sync-ui"
+
+    install -Dm644 "$root/atena-sync.service" \
+        "$pkgdir/usr/lib/systemd/user/atena-sync.service"
+    install -Dm644 "$root/atena-sync.desktop" \
+        "$pkgdir/usr/share/applications/atena-sync.desktop"
+    install -Dm644 "$root/atena-sync-console.desktop" \
+        "$pkgdir/usr/share/applications/atena-sync-console.desktop"
+    install -Dm755 "$root/atena-sync-setup" "$pkgdir/usr/bin/atena-sync-setup"
+    install -Dm755 "$root/atena-sync-console" "$pkgdir/usr/bin/atena-sync-console"
+    install -Dm644 "$root/99-atena-ap.conf" \
+        "$pkgdir/etc/NetworkManager/conf.d/99-atena-ap.conf"
+    install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    # Icones disponiveis no upstream: 128, 256 e o master 512.
+    install -Dm644 "$root/icons/atena-sync-128.png" \
+        "$pkgdir/usr/share/icons/hicolor/128x128/apps/atena-sync.png"
+    install -Dm644 "$root/icons/atena-sync-256.png" \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/atena-sync.png"
+    install -Dm644 "$root/icons/atena-sync.png" \
+        "$pkgdir/usr/share/icons/hicolor/512x512/apps/atena-sync.png"
+
+    # Garante que o tarball e do pkgver certo (evita release trocado).
+    # timeout evita travar se o binario nao suportar --version.
+    local got
+    got="$(timeout 60 "$pkgdir/usr/lib/atena-sync/bin/atena-sync" --version 2>/dev/null || true)"
+    if [[ "$got" != "atena-sync $pkgver" ]]; then
+        error "versao inesperada no tarball: '${got:-vazio}' (esperado 'atena-sync $pkgver')"
+        return 1
+    fi
+}

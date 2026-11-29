@@ -1,0 +1,122 @@
+# Maintainer: Seu Nome <voce@exemplo.com>
+#
+# Pacote fonte: clona o tag e compila com o cache offline do Gradle.
+# O segundo source (tarball de cache) e gerado por ../release.sh --cache e
+# evita qualquer download dentro do build(), como exige o repositorio.
+
+pkgname=atena-sync
+pkgver=0.1.0
+pkgrel=2
+pkgdesc='Sync local-first PC<->Android com rede privada (AP) opcional'
+arch=('x86_64')
+url='https://github.com/Pilha-DS/Atena-Connections'
+license=('GPL-3.0-or-later')
+
+depends=(
+    'bash'
+    'curl'
+    'fontconfig'
+    'freetype2'
+    'java-runtime>=21'
+    'libglvnd'
+    'libx11'
+    'libxext'
+    'libxi'
+    'libxrender'
+    'libxtst'
+    'wl-clipboard'
+)
+makedepends=('jdk21-openjdk' 'git')
+optdepends=(
+    'xclip: sincronizar o clipboard em sessao X11'
+    'hostapd: hospedar o AP privado no PC'
+    'dnsmasq: DHCP e DNS para quem entra no AP'
+    'iw: criar e remover a interface atena-ap'
+    'iptables: NAT e forward do AP'
+    'networkmanager: manter a interface atena-* fora do NM'
+)
+conflicts=('atena-sync-bin' 'atena-sync-git')
+backup=('etc/NetworkManager/conf.d/99-atena-ap.conf')
+install=atena-sync.install
+# jpackage ja entrega binarios finalizados; strip/elficacao podem quebra-los.
+options=(!strip !debug)
+
+source=(
+    "git+$url.git#tag=v$pkgver"
+    "atena-sync-gradle-$pkgver.tar.zst::$url/releases/download/v$pkgver/atena-sync-gradle-$pkgver.tar.zst"
+)
+sha256sums=(
+    'SKIP'  # source git: o commit do tag e o checksum
+    'COLE_O_SHA256_DO_CACHE_GRADLE'
+)
+
+_jdk_home=/usr/lib/jvm/java-21-openjdk
+
+build() {
+    export JAVA_HOME="$_jdk_home"
+    export GRADLE_USER_HOME="$srcdir/gradle-home"
+
+    local src="$srcdir/Atena-Connections"
+
+    ( cd "$src/atena-sync"
+      ./gradlew --offline --no-daemon --console=plain installDist
+    )
+    ( cd "$src/atena-sync/linux-arch-kde"
+      ./gradlew --offline --no-daemon --console=plain :app:createDistributable
+    )
+}
+
+check() {
+    local got
+    got="$(timeout 60 "$srcdir/Atena-Connections/atena-sync/build/install/atena-sync/bin/atena-sync" --version 2>/dev/null || true)"
+    if [[ "$got" != "atena-sync $pkgver" ]]; then
+        error "versao inesperada no build: '${got:-vazio}' (esperado 'atena-sync $pkgver')"
+        return 1
+    fi
+}
+
+package() {
+    local src="$srcdir/Atena-Connections/atena-sync"
+    local daemon="$src/build/install/atena-sync"
+    local gui="$src/linux-arch-kde/app/build/compose/binaries/main/app/atena-sync-ui"
+
+    [[ -x "$daemon/bin/atena-sync" ]] || error "installDist nao gerou o daemon"
+    [[ -x "$gui/bin/atena-sync-ui" ]] || error "createDistributable nao gerou a GUI"
+
+    install -dm755 \
+        "$pkgdir/usr/bin" \
+        "$pkgdir/usr/lib" \
+        "$pkgdir/usr/lib/systemd/user" \
+        "$pkgdir/usr/share/applications" \
+        "$pkgdir/usr/share/licenses/$pkgname" \
+        "$pkgdir/etc/NetworkManager/conf.d"
+
+    cp -a "$daemon" "$pkgdir/usr/lib/atena-sync"
+    cp -a "$gui" "$pkgdir/usr/lib/atena-sync-ui"
+
+    ln -s ../lib/atena-sync/bin/atena-sync "$pkgdir/usr/bin/atena-sync"
+    install -Dm755 "$src/packaging/common/atena-sync-ui" "$pkgdir/usr/bin/atena-sync-ui"
+
+    install -Dm644 "$src/packaging/common/atena-sync.service" \
+        "$pkgdir/usr/lib/systemd/user/atena-sync.service"
+    install -Dm644 "$src/packaging/common/atena-sync.desktop" \
+        "$pkgdir/usr/share/applications/atena-sync.desktop"
+    install -Dm644 "$src/packaging/common/atena-sync-console.desktop" \
+        "$pkgdir/usr/share/applications/atena-sync-console.desktop"
+    install -Dm755 "$src/packaging/common/atena-sync-setup" \
+        "$pkgdir/usr/bin/atena-sync-setup"
+    install -Dm755 "$src/packaging/common/atena-sync-console" \
+        "$pkgdir/usr/bin/atena-sync-console"
+    install -Dm644 "$src/packaging/common/99-atena-ap.conf" \
+        "$pkgdir/etc/NetworkManager/conf.d/99-atena-ap.conf"
+    install -Dm644 "$srcdir/Atena-Connections/LICENSE" \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    local icons="$src/linux-arch-kde/app/src/main/resources/icons"
+    install -Dm644 "$icons/atena-sync-128.png" \
+        "$pkgdir/usr/share/icons/hicolor/128x128/apps/atena-sync.png"
+    install -Dm644 "$icons/atena-sync-256.png" \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/atena-sync.png"
+    install -Dm644 "$icons/atena-sync.png" \
+        "$pkgdir/usr/share/icons/hicolor/512x512/apps/atena-sync.png"
+}

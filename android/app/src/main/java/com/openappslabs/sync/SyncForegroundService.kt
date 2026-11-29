@@ -1,0 +1,114 @@
+/*
+ * Copyright (c) 2026 Open Apps Labs
+ *
+ * This file is part of Atena Sync
+ *
+ * Atena Sync is free software: you can redistribute it and/or modify it under the terms of the
+ * GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+ *
+ * Atena Sync is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ * without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ * See the GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along with Atena Sync.
+ * If not, see <https://www.gnu.org/licenses/>.
+ */
+
+package com.openappslabs.sync
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+
+class SyncForegroundService : Service() {
+
+    private var server: AndroidServer? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        startForeground(NOTIFICATION_ID, buildNotification())
+        if (server == null) {
+            try {
+                server = AndroidServer(applicationContext).also { it.start() }
+                activeServer = server
+            } catch (error: Throwable) {
+                android.util.Log.e("AtenaSyncAndroid", "failed to start server", error)
+                // Keep the foreground service (and the activity process) alive so
+                // the UI can show the failure instead of the app vanishing.
+                server = null
+                activeServer = null
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        server?.close()
+        if (activeServer === server) activeServer = null
+        server = null
+        super.onDestroy()
+    }
+
+    private fun buildNotification(): Notification {
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.app_name),
+                    NotificationManager.IMPORTANCE_LOW
+                )
+            )
+        }
+        val open = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(getString(R.string.notification_text))
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        const val CHANNEL_ID = "atena_sync"
+        const val NOTIFICATION_ID = 18765
+        const val ACTION_STOP = "com.openappslabs.sync.STOP"
+
+        @Volatile
+        var activeServer: AndroidServer? = null
+            private set
+
+        fun start(context: Context) {
+            val intent = Intent(context, SyncForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.startService(
+                Intent(context, SyncForegroundService::class.java).setAction(ACTION_STOP)
+            )
+        }
+    }
+}

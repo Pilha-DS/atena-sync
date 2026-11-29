@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+#
+# atena-sync-ui - abre a GUI e garante o daemon do usuario no ar.
+#
+# O binario real fica em /usr/lib/atena-sync-ui (jpackage). Este wrapper so
+# inicia a unit quando ela existe; se o systemd nao estiver disponivel, a GUI
+# abre e mostra o proprio estado.
+#
+set -euo pipefail
+
+APP="atena-sync"
+REAL="/usr/lib/atena-sync-ui/bin/atena-sync-ui"
+
+if [[ ! -x "$REAL" ]]; then
+    printf 'erro: GUI não encontrada em %s\n' "$REAL" >&2
+    exit 1
+fi
+
+if [[ -d /run/systemd/system ]] && systemctl --user cat "$APP.service" >/dev/null 2>&1; then
+    systemctl --user start "$APP.service" >/dev/null 2>&1 || true
+fi
+
+exec "$REAL" "$@"

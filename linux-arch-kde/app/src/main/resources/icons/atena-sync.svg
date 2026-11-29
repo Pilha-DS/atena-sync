@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- Adaptive-style background in the Atena amber (brand mark) -->
+  <rect width="512" height="512" rx="112" fill="#F0B429"/>
+  <!-- Share / nodes glyph (same silhouette as Android ic_menu_share), ink on amber -->
+  <g fill="#101218" transform="translate(256 256) scale(14.5) translate(-12 -12)">
+    <!-- Material-ish share: three dots + connectors -->
+    <circle cx="18" cy="5" r="3.2"/>
+    <circle cx="6" cy="12" r="3.2"/>
+    <circle cx="18" cy="19" r="3.2"/>
+    <rect x="8.2" y="9.7" width="8.6" height="2.2" rx="1.1" transform="rotate(-32 12 12)"/>
+    <rect x="8.2" y="12.1" width="8.6" height="2.2" rx="1.1" transform="rotate(32 12 12)"/>
+  </g>
+</svg>

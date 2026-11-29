@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Atena Sync - console
+GenericName=Log do daemon
+Comment=Acompanha o log do daemon no terminal
+Exec=atena-sync-console
+TryExec=atena-sync-console
+Icon=atena-sync
+Terminal=true
+Categories=Network;Monitor;
+Keywords=sync;log;daemon;atena;

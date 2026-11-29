@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Atena Sync
+GenericName=Sincronizacao PC-Android
+Comment=Dashboard, dispositivos e transportes do daemon
+Exec=atena-sync-ui
+TryExec=atena-sync-ui
+Icon=atena-sync
+Terminal=false
+Categories=Network;Monitor;
+Keywords=sync;sincronizacao;lan;atena;
+StartupNotify=true
+StartupWMClass=atena-sync-ui

@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+#
+# atena-sync-setup - ativa o daemon do Atena Sync para o usuario atual.
+#
+# Os arquivos chegam em /usr pelo pacote, mas `systemctl --user` nao pode ser
+# executado pelo pacman (que roda como root). Este comando faz a parte
+# por-usuario: confere o Java, habilita o servico, espera o health e mostra
+# o token.
+#
+#   atena-sync-setup            habilita + inicia
+#   atena-sync-setup --restart  reinicia (depois de atualizar o pacote)
+#   atena-sync-setup --status   so mostra o estado
+#
+set -euo pipefail
+
+APP="atena-sync"
+PORT="${ATENA_SYNC_LOOPBACK_PORT:-18765}"
+URL="http://127.0.0.1:${PORT}"
+DAEMON="/usr/bin/$APP"
+
+log() { printf '%s\n' "$*"; }
+die() { printf 'erro: %s\n' "$*" >&2; exit 1; }
+
+has_systemd() { [[ -d /run/systemd/system ]]; }
+
+usage() {
+    cat <<'EOF'
+Uso: atena-sync-setup [--restart | --status]
+
+  (nenhum)   habilita e inicia o daemon do usuario
+  --restart  reinicia o daemon (depois de atualizar o pacote)
+  --status   mostra o estado do servico e do health
+EOF
+}
+
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    --status)
+        if has_systemd; then
+            systemctl --user --no-pager status "$APP.service" || true
+        fi
+        curl -fsS "$URL/health" || log "daemon nao respondeu em $URL"
+        exit 0
+        ;;
+    ""|--restart) ;;
+    *) usage >&2; exit 1 ;;
+esac
+
+[[ -x "$DAEMON" ]] || die "$DAEMON nao existe. Instale o pacote atena-sync ou atena-sync-bin."
+
+# --- pre-requisitos ----------------------------------------------------------
+
+command -v java >/dev/null 2>&1 || die "java nao encontrado: sudo pacman -S --needed jdk-openjdk"
+java_major="$(java -version 2>&1 | awk -F'"' '/version/ {print $2; exit}' | cut -d. -f1)"
+if [[ "$java_major" =~ ^[0-9]+$ ]] && (( java_major < 21 )); then
+    die "java $java_major e antigo; instale jdk-openjdk (21+)"
+fi
+
+# Instalacao manual antiga (install.sh): dois daemons disputariam as portas.
+if [[ -x "$HOME/.local/bin/$APP" ]]; then
+    log "aviso: existe uma instalacao manual em ~/.local/bin/$APP."
+    log "       rode 'cd atena-sync && ./install.sh uninstall' para evitar dois daemons."
+fi
+
+if ! has_systemd; then
+    log "systemd nao esta ativo nesta sessao; subindo em segundo plano."
+    mkdir -p "$HOME/.local/share/$APP"
+    if ! curl -fsS "$URL/health" >/dev/null 2>&1; then
+        nohup "$DAEMON" >"$HOME/.local/share/$APP/daemon.log" 2>&1 &
+        disown 2>/dev/null || true
+    fi
+else
+    systemctl --user daemon-reload
+    if [[ "${1:-}" == "--restart" ]]; then
+        systemctl --user enable "$APP.service" >/dev/null 2>&1 || true
+        systemctl --user restart "$APP.service"
+    else
+        systemctl --user enable --now "$APP.service"
+    fi
+fi
+
+# --- espera o health ---------------------------------------------------------
+
+ready=0
+for _ in $(seq 1 20); do
+    if curl -fsS "$URL/health" >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 0.5
+done
+
+if (( ready == 0 )); then
+    log "erro: o daemon nao respondeu em $URL."
+    if has_systemd; then
+        log "veja o log: journalctl --user -u $APP -n 50 --no-pager"
+    else
+        log "veja o log: ~/.local/share/$APP/daemon.log"
+    fi
+    exit 1
+fi
+
+# --- proximos passos ---------------------------------------------------------
+
+LOG_HINT="journalctl --user -u $APP -f"
+has_systemd || LOG_HINT="$HOME/.local/share/$APP/daemon.log"
+
+cat <<EOF
+
+Atena Sync esta rodando.
+
+  API para os apps : $URL
+  token + URL      : curl -s $URL/v1/setup
+  log              : $LOG_HINT
+  console grafico  : atena-sync-ui
+
+  Rede privada (AP do PC), opcional e com root:
+    sudo pacman -S --needed hostapd dnsmasq iw iptables
+    sudo $DAEMON ap up --peer <deviceId-do-celular>
+    sudo $DAEMON ap down
+
+  Ajustes por usuario: edite ~/.config/$APP/env e rode
+    systemctl --user restart $APP
+EOF

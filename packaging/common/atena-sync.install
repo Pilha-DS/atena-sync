@@ -1,0 +1,109 @@
+# Hook do pacman para atena-sync / atena-sync-bin.
+#
+# Roda como root: `systemctl --user` do usuario que instalou so funciona se a
+# sessao dele estiver ativa. Tentamos isso primeiro (yay/paru), senao deixamos
+# o `systemctl --global enable` para valer no proximo login.
+
+_installing_user() {
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        printf '%s\n' "$SUDO_USER"
+    fi
+}
+
+# Habilita (e sobe, se der) a unit para o usuario que chamou o pacman.
+_enable_user_unit() {
+    local user uid runtime
+    user="$(_installing_user)"
+    [[ -n "$user" ]] || return 1
+    command -v systemctl >/dev/null 2>&1 || return 1
+    uid="$(id -u "$user" 2>/dev/null)" || return 1
+    runtime="/run/user/$uid"
+
+    if [[ -d "$runtime" ]]; then
+        if runuser -u "$user" -- env \
+            XDG_RUNTIME_DIR="$runtime" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+            systemctl --user enable --now atena-sync.service >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+
+    # Sem sessao ativa: vale no proximo login de qualquer usuario.
+    systemctl --global enable atena-sync.service >/dev/null 2>&1
+}
+
+_hint_manual_install() {
+    local home=""
+    local user
+    user="$(_installing_user)"
+    if [[ -n "$user" ]]; then
+        home="$(getent passwd "$user" | cut -d: -f6)"
+    fi
+    if [[ -n "$home" && -x "$home/.local/bin/atena-sync" ]]; then
+        cat <<EOF
+>>> Atena Sync: encontrei uma instalacao manual em $home/.local/bin/atena-sync.
+>>> Rode "cd atena-sync && ./install.sh uninstall" para nao subir dois daemons
+>>> disputando as portas 18765/18766.
+EOF
+    fi
+}
+
+post_install() {
+    if _enable_user_unit; then
+        cat <<'EOF'
+>>> Atena Sync instalado e daemon iniciado para o seu usuario.
+>>>   console : atena-sync-ui
+>>>   health  : curl -s http://127.0.0.1:18765/health
+>>>   token   : curl -s http://127.0.0.1:18765/v1/setup
+>>>   AP do PC: sudo /usr/bin/atena-sync ap up --peer <deviceId>
+EOF
+    else
+        cat <<'EOF'
+>>> Atena Sync instalado. Ative o daemon com:
+>>>   atena-sync-setup
+EOF
+    fi
+    _hint_manual_install
+}
+
+post_upgrade() {
+    if _enable_user_unit; then
+        cat <<'EOF'
+>>> Atena Sync atualizado e daemon reiniciado.
+EOF
+    else
+        cat <<'EOF'
+>>> Atena Sync atualizado. Aplique no usuario com:
+>>>   atena-sync-setup --restart
+EOF
+    fi
+}
+
+pre_remove() {
+    local user home=""
+    user="$(_installing_user)"
+    if [[ -n "$user" ]]; then
+        home="$(getent passwd "$user" | cut -d: -f6)"
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --global disable atena-sync.service >/dev/null 2>&1 || true
+        if [[ -n "$user" && -d "/run/user/$(id -u "$user" 2>/dev/null || echo 0)" ]]; then
+            runuser -u "$user" -- systemctl --user stop atena-sync.service >/dev/null 2>&1 || true
+            runuser -u "$user" -- systemctl --user disable atena-sync.service >/dev/null 2>&1 || true
+        fi
+    fi
+    # O AP usa root (interface, NAT, iptables): derrube antes de remover.
+    if [[ -n "$home" && -f "$home/.local/share/atena-sync/hostapd.pid" ]]; then
+        cat <<EOF
+>>> O AP privado parece ativo. Limpe interface/iptables antes de remover:
+>>>   sudo /usr/bin/atena-sync ap down
+EOF
+    fi
+}
+
+post_remove() {
+    cat <<'EOF'
+>>> Dados preservados em ~/.local/share/atena-sync e ~/.config/atena-sync.
+>>> Apague manualmente se quiser remover tudo.
+EOF
+}

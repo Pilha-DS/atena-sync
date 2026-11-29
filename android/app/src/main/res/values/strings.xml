@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Atena Sync</string>
+    <string name="notification_title">Atena Sync</string>
+    <string name="notification_text">Sync local ativo (LAN + hub fallback)</string>
+    <string name="notification_listener_label">Atena Sync — notificações</string>
+    <string name="start_service">Iniciar sync</string>
+    <string name="stop_service">Parar sync</string>
+</resources>

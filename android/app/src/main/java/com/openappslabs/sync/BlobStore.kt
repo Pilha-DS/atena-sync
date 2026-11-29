@@ -1,0 +1,113 @@
+/*
+ * Copyright (c) 2026 Open Apps Labs
+ *
+ * This file is part of Atena Sync
+ *
+ * Atena Sync is free software: you can redistribute it and/or modify it under the terms of the
+ * GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+ *
+ * Atena Sync is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ * without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ * See the GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along with Atena Sync.
+ * If not, see <https://www.gnu.org/licenses/>.
+ */
+
+package com.openappslabs.sync
+
+import org.slf4j.LoggerFactory
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
+/**
+ * Content-addressed store for clipboard binaries (images, files).
+ *
+ * The file name is the sha256 of the content, so copying the same image twice
+ * costs one copy on disk and nothing on the wire. Nothing here interprets the
+ * bytes: the daemon is a bag of blobs, the peers decide what they mean.
+ */
+class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES) {
+
+    private val log = LoggerFactory.getLogger(BlobStore::class.java)
+    val dir: Path = dataDir.resolve("blobs")
+
+    init {
+        Files.createDirectories(dir)
+    }
+
+    fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    /** Stores [bytes] and returns its id; [expectedId] is checked when given. */
+    fun put(bytes: ByteArray, expectedId: String = ""): Result<String> = runCatching {
+        val id = sha256(bytes)
+        if (expectedId.isNotBlank() && !expectedId.equals(id, ignoreCase = true)) {
+            error("sha256 mismatch: announced $expectedId, got $id")
+        }
+        val target = dir.resolve(id)
+        if (!Files.exists(target)) {
+            val tmp = Files.createTempFile(dir, "blob-", ".part")
+            Files.write(tmp, bytes)
+            Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        }
+        id
+    }
+
+    fun path(id: String): Path? {
+        if (!isValidId(id)) return null
+        val file = dir.resolve(id.lowercase())
+        return if (Files.isRegularFile(file)) file else null
+    }
+
+    fun exists(id: String): Boolean = path(id) != null
+
+    /** Drops the bytes of [id]; the caller already checked no name uses it. */
+    fun remove(id: String) {
+        if (!isValidId(id)) return
+        runCatching { Files.deleteIfExists(dir.resolve(id.lowercase())) }
+            .onFailure { log.warn("could not remove blob {}: {}", id, it.message) }
+    }
+
+    fun size(id: String): Long = path(id)?.let { Files.size(it) } ?: 0L
+
+    fun totalBytes(): Long =
+        runCatching {
+            Files.list(dir).use { stream ->
+                stream.filter { Files.isRegularFile(it) }.mapToLong { Files.size(it) }.sum()
+            }
+        }.getOrDefault(0L)
+
+    /**
+     * Drops the least recently used blobs until the store fits [maxTotalBytes].
+     * Called at startup and after every insert; a missing blob is re-fetched
+     * from the peer that still has it.
+     */
+    fun collect(referenced: Set<String> = emptySet()) {
+        runCatching {
+            val files = Files.list(dir).use { stream -> stream.toList() }
+                .filter { Files.isRegularFile(it) }
+                .map { it to Files.getLastModifiedTime(it).toMillis() }
+                .sortedBy { it.second }
+            var total = files.sumOf { Files.size(it.first) }
+            for ((file, _) in files) {
+                if (total <= maxTotalBytes) break
+                val id = file.fileName.toString()
+                if (id in referenced) continue
+                val size = Files.size(file)
+                Files.deleteIfExists(file)
+                total -= size
+            }
+        }.onFailure { log.warn("blob collection failed: {}", it.message) }
+    }
+
+    private fun isValidId(id: String): Boolean =
+        id.length == 64 && id.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }
+
+    companion object {
+        /** 500 MiB of clipboard binaries is plenty for a rolling history. */
+        const val DEFAULT_MAX_TOTAL_BYTES = 500L * 1024 * 1024
+    }
+}
