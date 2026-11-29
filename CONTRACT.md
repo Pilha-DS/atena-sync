@@ -81,7 +81,7 @@ peers mDNS); hub ainda não transporta o bus.
 ## Streams universais (Atena Protocol v1)
 
 O contrato canônico — identidade, envelope, revisão, LWW, 409, tombstones,
-blobs e limites — está em [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Notes/blob/main/PROTOCOL.md). O mesmo contrato
+blobs e limites — está em [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Connections/blob/main/PROTOCOL.md). O mesmo contrato
 existe no hub (`/api/v1/apps/…`) e no daemon (`/v1/apps/…`).
 
 | Rota | Papel |

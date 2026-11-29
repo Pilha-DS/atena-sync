@@ -11,7 +11,7 @@ usa Wi‑Fi ou celular conforme os toggles de transporte.
 Além das réplicas legadas (notas, agenda, timers), o daemon mantém **streams
 universais** do Protocolo v1 (um snapshot opaco por `app_id` + `atena_id`) e os
 replica **direto entre pares** na LAN ou no AP privado, sem depender do hub. O
-contrato canônico está em [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Notes/blob/main/PROTOCOL.md).
+contrato canônico está em [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Connections/blob/main/PROTOCOL.md).
 
 ## Portas
 
@@ -39,7 +39,7 @@ Cada peer não usa "o primeiro método disponível": os dez métodos
 `wifi_direct`, `bluetooth`) recebem pontuação da tabela de pesos, com
 histerese, permanência mínima e cooldown. Os toggles acima só dizem se o método
 pode entrar na disputa. A tabela e as regras estão em
-[Atena Sync](https://github.com/Pilha-DS/Atena-Notes/blob/main/documents/Atena-Sync.md#seleção-de-transporte-por-peso).
+[Atena Sync](https://github.com/Pilha-DS/Atena-Connections/blob/main/documents/Atena-Sync.md#seleção-de-transporte-por-peso).
 
 A ponte com o Hub é só para os streams antigos (notas, agenda, timers) e fica
 atrás de `ATENA_SYNC_LEGACY_HUB` (padrão `1`). Os streams universais replicam
