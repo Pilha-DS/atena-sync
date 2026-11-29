@@ -1,17 +1,17 @@
 # Atena Sync
 
-Daemon local de sincronização do monorepo Atena. Os apps (Jotter, Agenda)
+Daemon local de sincronização do ecossistema Atena. Os apps (Jotter, Agenda)
 continuam **local-first** no SQLite deles; este processo só mantém
 **réplicas de retransmissão** e escolhe o melhor canal.
 
-O [Atena Hub](../atena-hub) é **fallback de internet** — apps **não** falam com
+O [Atena Hub](https://github.com/Pilha-DS/atena-hub) é **fallback de internet** — apps **não** falam com
 o hub direto: configuram o hub no daemon (`PUT /v1/hub`) e o daemon decide se
 usa Wi‑Fi ou celular conforme os toggles de transporte.
 
 Além das réplicas legadas (notas, agenda, timers), o daemon mantém **streams
 universais** do Protocolo v1 (um snapshot opaco por `app_id` + `atena_id`) e os
 replica **direto entre pares** na LAN ou no AP privado, sem depender do hub. O
-contrato canônico está em [`../PROTOCOL.md`](../PROTOCOL.md).
+contrato canônico está em [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Notes/blob/main/PROTOCOL.md).
 
 ## Portas
 
@@ -39,7 +39,7 @@ Cada peer não usa "o primeiro método disponível": os dez métodos
 `wifi_direct`, `bluetooth`) recebem pontuação da tabela de pesos, com
 histerese, permanência mínima e cooldown. Os toggles acima só dizem se o método
 pode entrar na disputa. A tabela e as regras estão em
-[Atena Sync](../documents/Atena-Sync.md#seleção-de-transporte-por-peso).
+[Atena Sync](https://github.com/Pilha-DS/Atena-Notes/blob/main/documents/Atena-Sync.md#seleção-de-transporte-por-peso).
 
 A ponte com o Hub é só para os streams antigos (notas, agenda, timers) e fica
 atrás de `ATENA_SYNC_LEGACY_HUB` (padrão `1`). Os streams universais replicam
@@ -724,7 +724,7 @@ A leitura do clipboard no Android acontece no teclado, que é um fork do
 [HeliBoard](https://github.com/HeliBorg/HeliBoard) v4.2 (GPL-3.0, créditos e
 licença do projeto original preservados) mantido em repositório separado:
 [`Pilha-DS/atena-keyboard`](https://github.com/Pilha-DS/atena-keyboard). Ele não
-faz parte do build deste monorepo.
+faz parte do build deste projeto.
 
 - Fala apenas com `127.0.0.1:18765`, então o app **Atena Sync** precisa estar
   rodando no celular; o token vem de `/v1/setup` (chamada de loopback), sem tela
@@ -758,4 +758,4 @@ Wi‑Fi Direct, Bluetooth, Docs, compartilhamento de tela, QR pairing, HLC.
 
 ## Licença
 
-GNU GPL v3.0 — ver [`LICENSE`](../LICENSE) na raiz do monorepo.
+GNU GPL v3.0 — ver [`LICENSE`](LICENSE).
