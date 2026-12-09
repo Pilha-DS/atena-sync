@@ -101,7 +101,7 @@ class RelayClipboard(
     fun publish(item: ClipboardItemDto) {
         if (!config.clipboardEnabled) return
         scope.launch {
-            for (peer in peers.all()) pushItem(peer.deviceId, item)
+            for (target in targets()) pushItem(target, item)
         }
     }
 
@@ -109,8 +109,20 @@ class RelayClipboard(
         if (!config.notificationsEnabled) return
         scope.launch {
             val payload = encode(RelayNotifFrame.serializer(), RelayNotifFrame(item = item)) ?: return@launch
-            for (peer in peers.all()) push(peer.deviceId, KIND_NOTIFICATION, payload)
+            for (target in targets()) push(target, KIND_NOTIFICATION, payload)
         }
+    }
+
+    /**
+     * Who the relay talks to: the LAN list is empty once the two devices are on
+     * different networks, and that is exactly when the relay is the only lane.
+     * The paired ids from the database keep working there.
+     */
+    private fun targets(): List<String> {
+        val own = database.deviceId()
+        return (peers.all().map { it.deviceId } + database.pairedDeviceIds())
+            .filter { it.isNotBlank() && it != own }
+            .distinct()
     }
 
     private suspend fun pushItem(toDeviceId: String, item: ClipboardItemDto, budget: Budget? = null) {
@@ -393,7 +405,7 @@ class RelayClipboard(
     private suspend fun catchUpAll() {
         val client = hub() ?: return
         if (!client.reachable()) return
-        val targets = peers.all()
+        val targets = targets()
         if (targets.isEmpty()) return
         val own = database.deviceId()
         val missing = pending.values
@@ -411,16 +423,16 @@ class RelayClipboard(
             .filter { it.originDeviceId != own }
             .map { it.itemId }
             .filter { it.isNotBlank() }
-        for (peer in targets) {
+        for (target in targets) {
             val request = RelayCatchUpFrame(
-                sinceClipboard = database.peerPullCursor(peer.deviceId, SyncStreams.CLIPBOARD_RELAY),
-                sinceNotifications = database.peerPullCursor(peer.deviceId, SyncStreams.NOTIFICATION_RELAY),
+                sinceClipboard = database.peerPullCursor(target, SyncStreams.CLIPBOARD_RELAY),
+                sinceNotifications = database.peerPullCursor(target, SyncStreams.NOTIFICATION_RELAY),
                 missingBlobs = missing,
                 haveItemIds = haveItems,
                 haveNotificationIds = haveNotes
             )
             val payload = encode(RelayCatchUpFrame.serializer(), request) ?: continue
-            push(peer.deviceId, KIND_CATCHUP, payload)
+            push(target, KIND_CATCHUP, payload)
         }
     }
 
