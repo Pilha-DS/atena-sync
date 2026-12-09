@@ -242,6 +242,8 @@ o mesmo caminho que as notas já usam.
 | texto grande | acima de 256 KB o texto não cabe num frame: vai como blob (campo `textRef`) e o item chega vazio de texto até o payload |
 | envio | cada frame é tentado 3× antes de desistir; o que falha fica para o próximo `clipcatchup` |
 | destino | os aparelhos **pareados** entram na lista, não só os descobertos na LAN (que se esvazia fora da rede local) |
+| lote | o catch-up entrega item por item, então só o **último** do lote vai para o clipboard — aplicar cada um faria o teclado do Android devolver os anteriores como itens novos |
+| dados móveis | rota tarifada (`cellular`/`metered`) não manda nem busca nada: o round do hub espera o Wi‑Fi e os frames ficam na fila, sem gastar o plano |
 | reparo | a cada 15 s o par manda `clipcatchup` com os ids que já tem e os blobs que faltam; o outro empurra só o que falta |
 | teto por rodada | 4 itens e 120 pedaços, para não encher a fila do hub (500 frames) |
 | notificação | o mesmo caminho, em frames `notifitem` |

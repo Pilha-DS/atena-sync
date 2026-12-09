@@ -146,6 +146,10 @@ class ClipboardSync(
             // cujo blob ainda não chegou precisa voltar no próximo ciclo, em
             // vez de ser pulado para sempre.
             var consumed = 0L
+            // A pull brings a batch: every item is stored, but only the newest
+            // one reaches the clipboard. Checking per item applies the whole
+            // batch, because each one is "the newest" until the next is stored.
+            val landmarks = mutableListOf<ClipboardItemDto>()
             for (item in body.items) {
                 if (item.originDeviceId == ownId) {
                     consumed++
@@ -163,17 +167,17 @@ class ClipboardSync(
                 // Register the pulled item locally first: the history and
                 // markApplied below only see rows that exist in this database.
                 val recorded = clipboard.publish(local).item
-                // With autoapply off the item still appears in the history;
-                // the user decides when it lands on the local clipboard.
-                // A pull brings a batch, so only its newest item is applied:
-                // replaying the whole history would overwrite the clipboard.
-                if (!recorded.applied && config.clipboardAutoApply &&
-                    clipboard.isNewestRemote(recorded.itemId, ownId)
-                ) {
-                    val applied = applier?.applyRemote(recorded) ?: false
-                    if (applied) clipboard.markApplied(recorded.itemId)
-                }
+                landmarks += recorded
                 consumed++
+            }
+            val last = landmarks.lastOrNull()
+            // With autoapply off the item still appears in the history; the
+            // user decides when it lands on the local clipboard.
+            if (last != null && !last.applied && config.clipboardAutoApply &&
+                clipboard.isNewestRemote(last.itemId, ownId)
+            ) {
+                val applied = applier?.applyRemote(last) ?: false
+                if (applied) clipboard.markApplied(last.itemId)
             }
             if (consumed > 0L) rememberCursor(peer.deviceId, since + consumed)
         }

@@ -118,6 +118,9 @@ class RemotePeerAgent(
     internal suspend fun tick() {
         val hub = client ?: return
         val facts = gate.facts()
+        // Paid route, no traffic: the inbox poll alone would keep spending the
+        // user's mobile data. The frames stay queued at the hub until Wi-Fi.
+        if (facts.cellular || facts.metered) return
         // Presence is cheap but not free: refresh less often on mobile data.
         val presenceEvery = if (facts.isCellularOnly) PRESENCE_CELLULAR_MS else PRESENCE_MS
         val now = System.currentTimeMillis()

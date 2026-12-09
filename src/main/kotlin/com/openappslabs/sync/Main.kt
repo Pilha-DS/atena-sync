@@ -301,7 +301,8 @@ fun main(args: Array<String>) {
         notificationApplier = notificationWatcher,
         config = config,
         scope = scope,
-        hub = { remoteAgent.hubClient() }
+        hub = { remoteAgent.hubClient() },
+        metered = { gate.facts().let { it.cellular || it.metered } }
     )
     remoteAgent.attachRelay(relayClipboard)
     clipboardSync.attachRelay(relayClipboard)

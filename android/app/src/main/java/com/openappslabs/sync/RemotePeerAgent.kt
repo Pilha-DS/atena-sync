@@ -117,6 +117,9 @@ class RemotePeerAgent(
     /** Probe used by tests: one round of presence + inbox without waiting. */
     internal suspend fun tick() {
         val hub = client ?: return
+        // Paid route, no traffic: the inbox poll alone would keep spending the
+        // user's mobile data. The frames stay queued at the hub until Wi-Fi.
+        if (cellular()) return
         val presenceEvery = if (cellular()) PRESENCE_CELLULAR_MS else PRESENCE_MS
         val now = System.currentTimeMillis()
         if (now - lastPresenceAt >= presenceEvery) {

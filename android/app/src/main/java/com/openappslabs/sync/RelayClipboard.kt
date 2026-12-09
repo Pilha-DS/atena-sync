@@ -57,7 +57,13 @@ class RelayClipboard(
     private val config: Config,
     private val scope: CoroutineScope,
     /** Resolved late: the agent owns the hub client and outlives the wiring. */
-    private val hub: () -> HubRendezvousClient?
+    private val hub: () -> HubRendezvousClient?,
+    /**
+     * Paid traffic is off limits: the caller says when the current route is
+     * metered (mobile data), and the relay then sends nothing. Receiving stays
+     * as it is, because the peer is the one paying for that side.
+     */
+    private val metered: () -> Boolean = { false }
 ) {
     private val log = LoggerFactory.getLogger(RelayClipboard::class.java)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -71,6 +77,10 @@ class RelayClipboard(
 
     /** One answer at a time: a slow push must not stack with the next request. */
     private val answering = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** The pending "write this batch's last item to the clipboard" task. */
+    @Volatile
+    private var applyJob: Job? = null
 
     @Volatile
     private var job: Job? = null
@@ -100,6 +110,10 @@ class RelayClipboard(
     /** A clipboard item captured here: payload first, then the item itself. */
     fun publish(item: ClipboardItemDto) {
         if (!config.clipboardEnabled) return
+        if (metered()) {
+            log.debug("relay: metered route, {} stays for Wi-Fi", item.itemId)
+            return
+        }
         scope.launch {
             for (target in targets()) pushItem(target, item)
         }
@@ -107,6 +121,7 @@ class RelayClipboard(
 
     fun publishNotification(item: NotificationItemDto) {
         if (!config.notificationsEnabled) return
+        if (metered()) return
         scope.launch {
             val payload = encode(RelayNotifFrame.serializer(), RelayNotifFrame(item = item)) ?: return@launch
             for (target in targets()) push(target, KIND_NOTIFICATION, payload)
@@ -339,12 +354,16 @@ class RelayClipboard(
         val item = resolveText(rawItem)
         pending.remove(item.itemId)
         val recorded = clipboard.publish(item).item
-        // A batch only lands its newest item on the clipboard: replaying the
-        // whole history would overwrite what the user copied, and on Android
-        // the keyboard would re-publish each write as a new item.
-        if (!recorded.applied && config.clipboardAutoApply &&
-            clipboard.isNewestRemote(recorded.itemId, database.deviceId())
-        ) {
+        if (recorded.applied || !config.clipboardAutoApply) return
+        // A catch-up delivers a batch frame by frame, so the item arriving now
+        // is the newest only until the next frame lands. Waiting the burst out
+        // keeps the clipboard on the last item; otherwise every historical item
+        // would be written, and on Android the keyboard would republish each
+        // write as a brand-new item of its own.
+        applyJob?.cancel()
+        applyJob = scope.launch {
+            delay(APPLY_SETTLE_MS)
+            if (!clipboard.isNewestRemote(recorded.itemId, database.deviceId())) return@launch
             val applied = clipboardApplier?.applyRemote(recorded) ?: false
             if (applied) clipboard.markApplied(recorded.itemId)
         }
@@ -403,6 +422,7 @@ class RelayClipboard(
 
     /** Tells every peer where this replica stopped, and what it still lacks. */
     private suspend fun catchUpAll() {
+        if (metered()) return
         val client = hub() ?: return
         if (!client.reachable()) return
         val targets = targets()
@@ -489,6 +509,9 @@ class RelayClipboard(
         private const val MAX_CHUNKS_PER_ROUND = 120
 
         private const val PENDING_TTL_MS = 10 * 60 * 1000L
+
+        /** How long a batch has to settle before the clipboard takes its last item. */
+        private const val APPLY_SETTLE_MS = 1_200L
 
         /** A hub hiccup must not cost the frame. */
         private const val PUSH_ATTEMPTS = 3

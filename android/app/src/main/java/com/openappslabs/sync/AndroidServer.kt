@@ -353,7 +353,8 @@ class AndroidServer(private val context: Context) : AutoCloseable {
             notificationApplier = notifApplier,
             config = config,
             scope = scope,
-            hub = { agent.hubClient() }
+            hub = { agent.hubClient() },
+            metered = { NetworkDetector.current() == NetworkKind.CELLULAR }
         ).also { relay ->
             agent.attachRelay(relay)
             sync.attachRelay(relay)
