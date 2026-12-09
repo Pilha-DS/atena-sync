@@ -218,15 +218,24 @@ class RemoteSyncClient {
      * Streams the peer holds. `null` means "could not ask" (unreachable, old
      * peer), which must not be confused with "peer has nothing".
      */
-    suspend fun listAppStreams(baseUrl: String, token: String): List<AppStreamSummaryDto>? {
+    suspend fun listAppStreams(
+        baseUrl: String,
+        token: String,
+        path: String = PATH_APPS,
+        timeoutMs: Long = TIMEOUT_LAN_MS,
+        emptyOnNotFound: Boolean = true
+    ): List<AppStreamSummaryDto>? {
         return runCatching {
-            val response = http.get("${baseUrl.trimEnd('/')}$PATH_APPS") {
-                timeout { requestTimeoutMillis = TIMEOUT_LAN_MS }
+            val response = http.get("${baseUrl.trimEnd('/')}$path") {
+                timeout { requestTimeoutMillis = timeoutMs }
                 header(HttpHeaders.Authorization, "Bearer $token")
             }
             when (response.status) {
                 HttpStatusCode.OK -> response.body<AppStreamListResponse>().streams
-                HttpStatusCode.NotFound -> emptyList()
+                // An old peer without the route has nothing to trade; an old
+                // hub must not be mistaken for an empty one, or the lane would
+                // "push" every stream into a 404.
+                HttpStatusCode.NotFound -> if (emptyOnNotFound) emptyList() else null
                 else -> null
             }
         }.onFailure { log.debug("list app streams on {} failed: {}", baseUrl, it.message) }
@@ -237,10 +246,12 @@ class RemoteSyncClient {
         baseUrl: String,
         token: String,
         appId: String,
-        atenaId: String
+        atenaId: String,
+        path: String = PATH_APPS,
+        timeoutMs: Long = TIMEOUT_LAN_MS
     ): AppStreamDto? = runCatching {
-        val response = http.get("${baseUrl.trimEnd('/')}$PATH_APPS/$appId/$atenaId") {
-            timeout { requestTimeoutMillis = TIMEOUT_LAN_MS }
+        val response = http.get("${baseUrl.trimEnd('/')}$path/$appId/$atenaId") {
+            timeout { requestTimeoutMillis = timeoutMs }
             header(HttpHeaders.Authorization, "Bearer $token")
         }
         when (response.status) {
@@ -254,17 +265,23 @@ class RemoteSyncClient {
      * Sends one snapshot. A `409` is not an error: it means the peer already
      * has a different winner, and the next pull converges the other way.
      */
-    suspend fun pushAppStream(baseUrl: String, token: String, snapshot: AppStreamDto): Boolean {
-        val url = "${baseUrl.trimEnd('/')}$PATH_APPS/${snapshot.appId}/${snapshot.atenaId}"
+    suspend fun pushAppStream(
+        baseUrl: String,
+        token: String,
+        snapshot: AppStreamDto,
+        path: String = PATH_APPS,
+        timeoutMs: Long = TIMEOUT_LAN_MS
+    ): Boolean {
+        val url = "${baseUrl.trimEnd('/')}$path/${snapshot.appId}/${snapshot.atenaId}"
         return runCatching {
             val response = if (snapshot.deleted) {
                 http.delete("$url?updatedAt=${snapshot.updatedAt}") {
-                    timeout { requestTimeoutMillis = TIMEOUT_LAN_MS }
+                    timeout { requestTimeoutMillis = timeoutMs }
                     header(HttpHeaders.Authorization, "Bearer $token")
                 }
             } else {
                 http.post(url) {
-                    timeout { requestTimeoutMillis = TIMEOUT_LAN_MS }
+                    timeout { requestTimeoutMillis = timeoutMs }
                     header(HttpHeaders.Authorization, "Bearer $token")
                     contentType(ContentType.Application.Json)
                     setBody(
@@ -289,6 +306,8 @@ class RemoteSyncClient {
         const val PATH_AGENDA = "/api/v1/tools/agenda/sync"
         const val PATH_AGENDA_TIMERS = "/api/v1/tools/agenda/timers/sync"
         const val PATH_APPS = "/v1/apps"
+        /** The hub serves the same contract under its versioned prefix. */
+        const val PATH_HUB_APPS = "/api/v1/apps"
         const val TIMEOUT_LAN_MS = 3_000L
         const val TIMEOUT_HUB_MS = 15_000L
     }

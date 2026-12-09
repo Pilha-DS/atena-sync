@@ -16,9 +16,11 @@
 
 package com.openappslabs.sync
 
+import java.net.URI
+
 /**
- * The transport contract is the SDK's; the daemon only supplies the two lanes
- * it knows about (normal LAN and its private access point). The legacy
+ * The transport contract is the SDK's; the daemon only supplies the lanes it
+ * knows about (normal LAN, its private access point and the hub). The legacy
  * [RemoteSyncClient] still carries the daemon's other streams, so it is reused
  * here instead of opening a second HTTP client.
  */
@@ -57,6 +59,100 @@ class ApAppTransport(
     token: () -> String
 ) : RemoteSyncAppTransport("ap", remote, token) {
     override fun available(peer: DiscoveredPeer): Boolean = isApPeer(peer)
+}
+
+/**
+ * The hub lane for the universal streams: the daemon keeps the same replica on
+ * the Atena Hub, so a device that is away from the LAN still converges.
+ *
+ * The hub speaks the same Protocol v1 as a peer, so only the address, the
+ * account token and the (longer) timeout differ — the convergence algorithm is
+ * untouched. The hub is one account-wide replica, not a device: it enters the
+ * replication table as a synthetic peer so the selector and the activity
+ * history treat it like any other lane.
+ */
+class HubAppTransport(
+    private val remote: RemoteSyncClient,
+    private val hubUrl: () -> String?,
+    private val hubToken: () -> String?
+) : AppTransport {
+
+    override val id: String = PEER_ID
+
+    override fun available(peer: DiscoveredPeer): Boolean =
+        peer.deviceId == PEER_ID && target() != null
+
+    override suspend fun list(peer: DiscoveredPeer): List<AppStreamSummaryDto>? =
+        target()?.let { (url, token) ->
+            remote.listAppStreams(
+                baseUrl = url,
+                token = token,
+                path = RemoteSyncClient.PATH_HUB_APPS,
+                timeoutMs = RemoteSyncClient.TIMEOUT_HUB_MS,
+                // A hub that does not serve Protocol v1 must stay silent, not
+                // look like an empty replica.
+                emptyOnNotFound = false
+            )
+        }
+
+    override suspend fun pull(
+        peer: DiscoveredPeer,
+        appId: String,
+        atenaId: String
+    ): AppStreamDto? = target()?.let { (url, token) ->
+        remote.pullAppStream(
+            baseUrl = url,
+            token = token,
+            appId = appId,
+            atenaId = atenaId,
+            path = RemoteSyncClient.PATH_HUB_APPS,
+            timeoutMs = RemoteSyncClient.TIMEOUT_HUB_MS
+        )
+    }
+
+    override suspend fun push(peer: DiscoveredPeer, snapshot: AppStreamDto): Boolean =
+        target()?.let { (url, token) ->
+            remote.pushAppStream(
+                baseUrl = url,
+                token = token,
+                snapshot = snapshot,
+                path = RemoteSyncClient.PATH_HUB_APPS,
+                timeoutMs = RemoteSyncClient.TIMEOUT_HUB_MS
+            )
+        } ?: false
+
+    /** Hub address and token, or `null` when the hub is not configured. */
+    private fun target(): Pair<String, String>? {
+        val url = hubUrl()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val token = hubToken()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return url to token
+    }
+
+    companion object {
+        /** Also the transport id: the SDK maps it to `TransportMethod.HUB`. */
+        const val PEER_ID = "hub"
+
+        /**
+         * Synthetic peer standing for the hub, or `null` when it is not
+         * configured — which keeps the lane out of the replication table.
+         */
+        fun peer(hubUrl: String?): DiscoveredPeer? {
+            val raw = hubUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+            val port = when {
+                uri.port > 0 -> uri.port
+                uri.scheme?.equals("https", ignoreCase = true) == true -> 443
+                else -> 80
+            }
+            return DiscoveredPeer(
+                deviceId = PEER_ID,
+                deviceName = "Atena Hub",
+                host = host,
+                port = port
+            )
+        }
+    }
 }
 
 private fun isApPeer(peer: DiscoveredPeer): Boolean =

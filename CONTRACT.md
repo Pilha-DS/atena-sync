@@ -109,7 +109,12 @@ Apps atuais continuam em:
 | agenda | `POST /api/v1/tools/agenda/sync`, `POST /v1/streams/agenda/sync` |
 | agenda-timers | `POST /api/v1/tools/agenda/timers/sync`, `POST /v1/streams/agenda-timers/sync` |
 
-Essas rotas mantêm réplica LWW + cursores. A migração dos apps para markers +
+Essas rotas mantêm réplica LWW + cursores. Cada stream é registrado separadamente
+no status: `GET /v1/status` → `streams[]` com `id`, `lastSyncAt`, `lastOk`,
+`lastVia`, `lastTarget`, `lastErrorAt` e `lastError` (texto da última falha, em
+uma linha). Uma falha na agenda não aparece mais como erro no jotter, e o
+próximo sucesso só devolve `lastOk` para `true` — o motivo continua em
+`lastError` para diagnóstico. A migração dos apps para markers +
 messaging é **opt-in** (feature flag no cliente); aposentar a réplica só depois
 que o caminho novo estiver estável.
 

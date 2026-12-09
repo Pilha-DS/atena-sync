@@ -1,15 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg">#FF1E2124</color>
-    <color name="surface">#FF232629</color>
-    <color name="surface_elevated">#FF2C3034</color>
-    <color name="accent">#FFF0B429</color>
-    <color name="accent_soft">#33F0B429</color>
-    <color name="on_accent">#FF101218</color>
-    <color name="text_primary">#FFEFF0F1</color>
-    <color name="text_muted">#FFB0B3B8</color>
-    <color name="outline">#33FFFFFF</color>
-    <color name="ok">#FF3DDC97</color>
-    <color name="danger">#FFE35656</color>
-    <color name="danger_soft">#33E35656</color>
+    <!--
+      Atena Sync dark palette. Every screen reads from these tokens; no component
+      hardcodes a color. Mirrors the desktop Compose theme (ui/theme/Theme.kt).
+    -->
+    <color name="bg">#FF181A1F</color>
+    <color name="surface">#FF22252B</color>
+    <color name="surface_elevated">#FF292C33</color>
+    <color name="accent">#FFF4C44E</color>
+    <color name="accent_soft">#26F4C44E</color>
+    <color name="on_accent">#FF17181C</color>
+    <color name="text_primary">#FFF1F2F4</color>
+    <color name="text_muted">#FF999FAE</color>
+    <color name="outline">#FF343740</color>
+    <color name="ok">#FF80DBAD</color>
+    <color name="ok_soft">#1F80DBAD</color>
+    <color name="danger">#FFFF9393</color>
+    <color name="danger_soft">#1FFF9393</color>
+    <color name="warning">#FFF4C44E</color>
+    <color name="warning_soft">#1FF4C44E</color>
+    <color name="scrim">#B3000000</color>
 </resources>

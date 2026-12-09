@@ -85,6 +85,9 @@ class ApiClient(
     fun clearClipboard(): PairActionResponse =
         post("/v1/clipboard/clear", Unit, auth = true)
 
+    fun publishClipboard(item: ClipboardItemDto): ClipboardPublishResponse =
+        post("/v1/clipboard/publish", item, auth = true)
+
     fun notifications(since: Long = 0L, limit: Int = 200): NotificationItemsResponse =
         get("/v1/notifications?since=$since&limit=$limit", auth = true)
 

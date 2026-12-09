@@ -81,21 +81,32 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
         }.getOrDefault(0L)
 
     /**
-     * Drops the least recently used blobs until the store fits [maxTotalBytes].
+     * Drops the least recently used blobs until the store fits [maxTotalBytes],
+     * and also drops payloads that no item references anymore.
      * Called at startup and after every insert; a missing blob is re-fetched
      * from the peer that still has it.
+     *
+     * Um blob órfão só é apagado depois de [orphanGraceMs]: o histórico tem
+     * um teto curto, então o payload de um item recém-podado pode ainda estar
+     * sendo puxado por um par que estava offline. A carência cobre isso sem
+     * deixar o disco crescer para sempre.
      */
-    fun collect(referenced: Set<String> = emptySet()) {
+    fun collect(
+        referenced: Set<String> = emptySet(),
+        orphanGraceMs: Long = DEFAULT_ORPHAN_GRACE_MS,
+        now: Long = System.currentTimeMillis()
+    ) {
         runCatching {
             val files = Files.list(dir).use { stream -> stream.toList() }
                 .filter { Files.isRegularFile(it) }
                 .map { it to Files.getLastModifiedTime(it).toMillis() }
                 .sortedBy { it.second }
             var total = files.sumOf { Files.size(it.first) }
-            for ((file, _) in files) {
-                if (total <= maxTotalBytes) break
+            for ((file, modified) in files) {
                 val id = file.fileName.toString()
                 if (id in referenced) continue
+                val orphanTooOld = now - modified >= orphanGraceMs
+                if (!orphanTooOld && total <= maxTotalBytes) continue
                 val size = Files.size(file)
                 Files.deleteIfExists(file)
                 total -= size
@@ -109,5 +120,8 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
     companion object {
         /** 500 MiB of clipboard binaries is plenty for a rolling history. */
         const val DEFAULT_MAX_TOTAL_BYTES = 500L * 1024 * 1024
+
+        /** Um dia de carência para o par que estava offline ainda conseguir puxar. */
+        const val DEFAULT_ORPHAN_GRACE_MS = 24L * 60 * 60 * 1000
     }
 }

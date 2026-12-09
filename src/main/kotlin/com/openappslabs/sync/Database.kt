@@ -279,6 +279,24 @@ class Database(private val file: Path) {
         ) { rs -> rs.getLong(1) } ?: 0L
     } ?: 0L
 
+    /**
+     * Persists only the pull cursor, leaving the push cursor untouched. Used
+     * by streams that are pull-only (clipboard), where a push cursor has no
+     * meaning and must not be reset by an unrelated pull.
+     */
+    fun setPeerPullCursor(
+        peerDeviceId: String,
+        pullCursor: Long,
+        stream: String = SyncStreams.JOTTER
+    ) = write { connection ->
+        connection.execute(
+            "INSERT INTO stream_cursors(peer_id, stream, pull_cursor, push_cursor, updated_at) " +
+                "VALUES(?,?,?,0,?) ON CONFLICT(peer_id, stream) DO UPDATE SET " +
+                "pull_cursor = excluded.pull_cursor, updated_at = excluded.updated_at",
+            peerDeviceId, stream, pullCursor, System.currentTimeMillis()
+        )
+    }
+
     fun setPeerCursors(
         peerDeviceId: String,
         pullCursor: Long,
@@ -502,6 +520,18 @@ class Database(private val file: Path) {
             """.trimIndent(),
             "CREATE INDEX IF NOT EXISTS index_clipboard_items_seq ON clipboard_items (sync_seq)",
             "CREATE INDEX IF NOT EXISTS index_clipboard_items_created ON clipboard_items (created_at)",
+            """
+            CREATE TABLE IF NOT EXISTS clipboard_blobs (
+                item_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                blob_id TEXT NOT NULL DEFAULT '',
+                file_name TEXT NOT NULL DEFAULT '',
+                mime_type TEXT NOT NULL DEFAULT 'text/plain',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (item_id, position)
+            )
+            """.trimIndent(),
+            "CREATE INDEX IF NOT EXISTS index_clipboard_blobs_id ON clipboard_blobs (blob_id)",
             """
             CREATE TABLE IF NOT EXISTS notification_items (
                 sync_seq INTEGER NOT NULL,

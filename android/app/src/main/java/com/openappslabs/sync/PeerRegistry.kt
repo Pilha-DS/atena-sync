@@ -25,6 +25,8 @@ import java.util.concurrent.ConcurrentHashMap
  */
 typealias DiscoveredPeer = com.openappslabs.atena.sdk.discovery.DiscoveredPeer
 typealias PeerListener = com.openappslabs.atena.sdk.discovery.PeerListener
+/** Where the replication loop reads peers from (LAN discovery or the hub). */
+typealias PeerSource = com.openappslabs.atena.sdk.discovery.PeerSource
 
 /** Presentation DTO still owned by the daemon's status API. */
 fun DiscoveredPeer.toDto(paired: Boolean = false): PeerDto = PeerDto(

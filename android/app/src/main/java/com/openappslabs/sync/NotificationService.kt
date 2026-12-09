@@ -168,14 +168,15 @@ class NotificationService(
         ) { it.readItem() }
     }
 
+    /**
+     * Limpa o histórico local sem resetar o contador de sequência. Resetar
+     * aqui quebrava o sync de vez: o par guarda um cursor alto e todo item
+     * novo (voltar a 1, 2, 3…) caía abaixo dele e nunca mais era puxado.
+     * A sequência é monotônica de propósito — é ela que ordena o protocolo.
+     */
     fun clear() {
         database.write { connection ->
             connection.execute("DELETE FROM notification_items")
-            connection.execute(
-                "INSERT INTO meta(key, value) VALUES(?, '0') " +
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                Database.KEY_NOTIFICATION_SEQ
-            )
         }
         events?.emit(EVENT_NOTIFICATION_STATE, "cleared")
     }
@@ -195,6 +196,7 @@ class NotificationService(
             it.getString(1)
         } in setOf("1", "true", "yes")
 
+    /** Mantém as [history] notificações mais novas; as antigas deixam de existir. */
     private fun prune(connection: SQLiteDatabase) {
         connection.execute(
             "DELETE FROM notification_items WHERE sync_seq <= (" +
@@ -202,6 +204,13 @@ class NotificationService(
             history
         )
     }
+
+    /**
+     * Aplica o limite na hora. Sem isso um histórico menor só valeria no
+     * próximo publish, e um banco já acima do teto ficaria acima até chegar
+     * algo novo.
+     */
+    fun trimHistory() = database.write { connection -> prune(connection) }
 
     private fun Row.readItem() = NotificationItemDto(
         itemId = getString(2),
@@ -224,6 +233,6 @@ class NotificationService(
         /** Shown as the desktop/Android app name when applying a remote popup. */
         const val BRIDGE_APP_NAME = "Atena Sync"
 
-        const val DEFAULT_HISTORY = 300
+        const val DEFAULT_HISTORY = 10
     }
 }

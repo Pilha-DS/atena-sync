@@ -68,6 +68,9 @@ class ClipboardSync(
     private val log = LoggerFactory.getLogger(ClipboardSync::class.java)
     private val cursors = HashMap<String, Long>()
 
+    /** Falhas seguidas por item, para que um blob perdido não trave a fila. */
+    private val blobFailures = HashMap<String, Int>()
+
     fun start() {
         if (!config.clipboardEnabled) return
         scope.launch {
@@ -106,7 +109,7 @@ class ClipboardSync(
         val ownId = database.deviceId()
         for (peer in peers.all()) {
             val base = baseUrl(peer)
-            val since = cursors[peer.deviceId] ?: 0L
+            val since = cursorFor(peer.deviceId)
             val response = runCatching {
                 http.get("$base/v1/clipboard") {
                     token()
@@ -117,9 +120,24 @@ class ClipboardSync(
             if (response.status != HttpStatusCode.OK) continue
             val body = runCatching { response.body<ClipboardItemsResponse>() }.getOrNull() ?: continue
 
+            // O cursor só avança sobre o que foi realmente consumido: um item
+            // cujo blob ainda não chegou precisa voltar no próximo ciclo, em
+            // vez de ser pulado para sempre.
+            var consumed = 0L
             for (item in body.items) {
-                if (item.originDeviceId == ownId) continue
-                val local = ensureLocalBlob(base, item) ?: continue
+                if (item.originDeviceId == ownId) {
+                    consumed++
+                    continue
+                }
+                val local = ensureLocalBlob(base, item)
+                if (local == null) {
+                    // Blob indisponível agora: tenta de novo depois. Se o
+                    // payload sumiu de vez, desiste para não travar a fila.
+                    if (!giveUpOnBlob(item.itemId)) break
+                    consumed++
+                    continue
+                }
+                blobFailures.remove(item.itemId)
                 // Register the pulled item locally first: the history and
                 // markApplied below only see rows that exist in this database.
                 val recorded = clipboard.publish(local).item
@@ -129,29 +147,50 @@ class ClipboardSync(
                     val applied = applier?.applyRemote(recorded) ?: false
                     if (applied) clipboard.markApplied(recorded.itemId)
                 }
+                consumed++
             }
-            if (body.nextSince > since) cursors[peer.deviceId] = body.nextSince
+            if (consumed > 0L) rememberCursor(peer.deviceId, since + consumed)
         }
+    }
+
+    /** Cursor persistido: um restart não deve refazer o pull e reaplicar o histórico. */
+    private fun cursorFor(peerDeviceId: String): Long =
+        cursors[peerDeviceId] ?: database.peerPullCursor(peerDeviceId, SyncStreams.CLIPBOARD)
+
+    private fun rememberCursor(peerDeviceId: String, cursor: Long) {
+        cursors[peerDeviceId] = cursor
+        database.setPeerPullCursor(peerDeviceId, cursor, SyncStreams.CLIPBOARD)
+    }
+
+    /** Conta falhas seguidas do mesmo blob; a partir do limite, o item é dado por perdido. */
+    private fun giveUpOnBlob(itemId: String): Boolean {
+        val attempts = (blobFailures[itemId] ?: 0) + 1
+        blobFailures[itemId] = attempts
+        if (attempts < MAX_BLOB_ATTEMPTS) return false
+        log.warn("clipboard item {} skipped: blob unavailable after {} attempts", itemId, attempts)
+        return true
     }
 
     /** Downloads the payload before the item is applied, if it is missing. */
     private suspend fun ensureLocalBlob(base: String, item: ClipboardItemDto): ClipboardItemDto? {
-        if (item.skipped || item.blobId.isBlank() || blobs.exists(item.blobId)) return item
-        val response = runCatching {
-            http.get("$base/v1/blobs/${item.blobId}") {
-                token()
-                timeout { requestTimeoutMillis = 60_000 }
+        if (item.skipped) return item
+        for (blob in item.fileBlobs()) {
+            if (blob.blobId.isBlank() || blobs.exists(blob.blobId)) continue
+            val response = runCatching {
+                http.get("$base/v1/blobs/${blob.blobId}") {
+                    token()
+                    timeout { requestTimeoutMillis = 60_000 }
+                }
+            }.getOrNull() ?: return null
+            if (response.status != HttpStatusCode.OK) return null
+            val bytes = runCatching { response.bodyAsBytes() }.getOrNull() ?: return null
+            val stored = blobs.put(bytes, blob.blobId).isSuccess
+            if (!stored) {
+                log.warn("blob {} from {} is corrupt", blob.blobId, base)
+                return null
             }
-        }.getOrNull() ?: return null
-        if (response.status != HttpStatusCode.OK) return null
-        val bytes = runCatching { response.bodyAsBytes() }.getOrNull() ?: return null
-        return blobs.put(bytes, item.blobId).fold(
-            onSuccess = { item },
-            onFailure = {
-                log.warn("blob {} from {} is corrupt: {}", item.blobId, base, it.message)
-                null
-            }
-        )
+        }
+        return item
     }
 
     /** Uploads the payload when the peer does not have it yet. */
@@ -160,19 +199,23 @@ class ClipboardSync(
         base: String,
         item: ClipboardItemDto
     ): ClipboardItemDto? {
-        if (item.skipped || item.blobId.isBlank()) return item
-        val file = blobs.path(item.blobId) ?: return null
-        val bytes = Files.readAllBytes(file)
-        val response = runCatching {
-            http.post("$base/v1/blobs") {
-                token()
-                header("X-Atena-Sha256", item.blobId)
-                contentType(ContentType.Application.OctetStream)
-                setBody(bytes)
-                timeout { requestTimeoutMillis = 60_000 }
-            }
-        }.getOrNull() ?: return null
-        return if (response.status == HttpStatusCode.OK) item else null
+        if (item.skipped) return item
+        for (blob in item.fileBlobs()) {
+            if (blob.blobId.isBlank()) continue
+            val file = blobs.path(blob.blobId) ?: return null
+            val bytes = Files.readAllBytes(file)
+            val response = runCatching {
+                http.post("$base/v1/blobs") {
+                    token()
+                    header("X-Atena-Sha256", blob.blobId)
+                    contentType(ContentType.Application.OctetStream)
+                    setBody(bytes)
+                    timeout { requestTimeoutMillis = 60_000 }
+                }
+            }.getOrNull() ?: return null
+            if (response.status != HttpStatusCode.OK) return null
+        }
+        return item
     }
 
     private fun baseUrl(peer: DiscoveredPeer): String = peer.baseUrl()
@@ -184,6 +227,9 @@ class ClipboardSync(
     companion object {
         /** Fast enough to feel instant, cheap enough for a battery. */
         const val PULL_INTERVAL_MS = 1_500L
+
+        /** ~30s de tentativas antes de descartar um payload que não chega. */
+        private const val MAX_BLOB_ATTEMPTS = 20
 
         private fun defaultClient(): HttpClient = HttpClient(CIO) {
             expectSuccess = false

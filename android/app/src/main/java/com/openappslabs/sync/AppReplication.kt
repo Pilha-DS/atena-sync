@@ -25,7 +25,7 @@ package com.openappslabs.sync
  * the activity sink are local to the daemon.
  */
 class AppReplication(
-    peers: PeerRegistry,
+    peers: PeerSource,
     store: AppStreamStore,
     transports: List<AppTransport>,
     activity: SyncActivity? = null

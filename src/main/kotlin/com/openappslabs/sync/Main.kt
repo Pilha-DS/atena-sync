@@ -123,6 +123,21 @@ fun main(args: Array<String>) {
         ),
         activity = activity
     )
+    // Universal streams over the hub: the daemon keeps the same replica on the
+    // server so a device that is away from the LAN still converges. The apps
+    // stay on SERVICE and never see a hub URL or token.
+    val hubAppReplication = AppReplication(
+        peers = { HubAppTransport.peer(database.hubUrl())?.let { listOf(it) } ?: emptyList() },
+        store = appStreamStore,
+        transports = listOf(
+            HubAppTransport(
+                remote = remote,
+                hubUrl = { database.hubUrl() },
+                hubToken = { database.hubToken() }
+            )
+        ),
+        activity = activity
+    )
     // Clipboard: local table + content-addressed blobs; the watcher mirrors
     // the desktop clipboard and the sync moves entries to/from peers.
     val blobStore = BlobStore(config.dataDir)
@@ -246,6 +261,7 @@ fun main(args: Array<String>) {
         localHost = { lanIpv4Host() },
         apPeers = apPeers,
         appReplication = appReplication,
+        hubAppReplication = hubAppReplication,
         gate = gate,
         heavyQueue = heavyQueue,
         legacyHub = config.legacyHub
@@ -363,6 +379,9 @@ fun main(args: Array<String>) {
     lan.start(wait = false)
 
     if (config.clipboardEnabled) {
+        // Aplica o limite de histórico já no boot; depois disso o GC de blobs
+        // pode apagar os payloads que ficaram sem referência.
+        clipboardService.trimHistory()
         blobStore.collect(
             referenced = clipboardService.referencedBlobIds() + appStreamStore.referencedBlobHashes()
         )
@@ -370,6 +389,7 @@ fun main(args: Array<String>) {
         clipboardSync.start()
     }
     if (config.notificationsEnabled) {
+        notificationService.trimHistory()
         notificationWatcher.start()
         notificationSync.start()
     }

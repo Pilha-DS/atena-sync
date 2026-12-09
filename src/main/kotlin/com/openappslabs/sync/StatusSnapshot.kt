@@ -57,7 +57,8 @@ fun buildStatusResponse(
                 lastOk = it.lastOk,
                 lastVia = it.lastVia,
                 lastTarget = it.lastTarget,
-                lastErrorAt = it.lastErrorAt
+                lastErrorAt = it.lastErrorAt,
+                lastError = it.lastError
             )
         },
         replicas = database.replicaCounts(),

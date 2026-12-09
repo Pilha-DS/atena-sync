@@ -18,6 +18,8 @@ package com.openappslabs.sync
 
 import android.content.Context
 import android.util.Log
+import com.openappslabs.atena.sdk.hub.HubRendezvousClient
+import com.openappslabs.atena.sdk.transport.RemotePeerTransport
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
@@ -174,6 +176,9 @@ class AndroidServer(private val context: Context) : AutoCloseable {
             scope = scope
         )
         notificationSync = notifSync
+        // Aplica o limite de histórico já no boot, não só na próxima chegada.
+        clipboard.trimHistory()
+        notifService.trimHistory()
         // Screenshots do not pass through the clipboard; MediaStore is the only
         // place they appear, and only the media permission opens it.
         screenshots = ScreenshotWatcher(
@@ -222,12 +227,47 @@ class AndroidServer(private val context: Context) : AutoCloseable {
         // Independent of the hub, the same as on the desktop daemon.
         val sharedActivity = SyncActivity()
         val appStreamStore = AppStreamStore(db, config.maxSnapshotBytes) { db.deviceId() }
+        // Remote P2P is only a candidate when the hub is configured: it is the
+        // rendezvous point and the relay of last resort. Same rule as the
+        // desktop daemon, so both sides can fall back LAN → AP → internet.
+        val hubRendezvous = run {
+            val url = db.hubUrl()
+            val token = db.hubToken()
+            if (url.isNullOrBlank() || token.isNullOrBlank()) null
+            else HubRendezvousClient(baseUrl = url, token = { db.hubToken().orEmpty() })
+        }
+        val remoteTransport = hubRendezvous?.let { hub ->
+            RemotePeerTransport(
+                hub = hub,
+                selfDeviceId = db.deviceId(),
+                token = { db.authToken() },
+                endpointOf = { deviceId ->
+                    peerReg.get(deviceId)?.let { "http://${it.host}:${it.port}" }
+                }
+            )
+        }
         val appReplication = AppReplication(
             peers = peerReg,
             store = appStreamStore,
-            transports = listOf(
+            transports = listOfNotNull(
                 LanAppTransport(client) { db.authToken() },
-                ApAppTransport(client) { db.authToken() }
+                ApAppTransport(client) { db.authToken() },
+                remoteTransport
+            ),
+            activity = sharedActivity
+        )
+        // Universal streams over the hub: the same replica, so a device that is
+        // away from the LAN still converges. Configured once here, never in the
+        // apps — they only know the local daemon.
+        val hubAppReplication = AppReplication(
+            peers = { HubAppTransport.peer(db.hubUrl())?.let { listOf(it) } ?: emptyList() },
+            store = appStreamStore,
+            transports = listOf(
+                HubAppTransport(
+                    remote = client,
+                    hubUrl = { db.hubUrl() },
+                    hubToken = { db.hubToken() }
+                )
             ),
             activity = sharedActivity
         )
@@ -272,6 +312,7 @@ class AndroidServer(private val context: Context) : AutoCloseable {
             localHost = { lanIpv4HostAndroid(context) },
             apPeers = apPeers,
             appReplication = appReplication,
+            hubAppReplication = hubAppReplication,
             legacyHub = config.legacyHub
         )
         orch.start()

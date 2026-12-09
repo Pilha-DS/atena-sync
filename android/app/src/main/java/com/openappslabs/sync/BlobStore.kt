@@ -85,17 +85,24 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
      * Called at startup and after every insert; a missing blob is re-fetched
      * from the peer that still has it.
      */
-    fun collect(referenced: Set<String> = emptySet()) {
+    fun collect(
+        referenced: Set<String> = emptySet(),
+        orphanGraceMs: Long = DEFAULT_ORPHAN_GRACE_MS,
+        now: Long = System.currentTimeMillis()
+    ) {
         runCatching {
             val files = Files.list(dir).use { stream -> stream.toList() }
                 .filter { Files.isRegularFile(it) }
                 .map { it to Files.getLastModifiedTime(it).toMillis() }
                 .sortedBy { it.second }
             var total = files.sumOf { Files.size(it.first) }
-            for ((file, _) in files) {
-                if (total <= maxTotalBytes) break
+            for ((file, modified) in files) {
                 val id = file.fileName.toString()
                 if (id in referenced) continue
+                // Órfão só sai depois da carência: o par que estava offline
+                // ainda pode estar puxando o payload de um item recém-podado.
+                val orphanTooOld = now - modified >= orphanGraceMs
+                if (!orphanTooOld && total <= maxTotalBytes) continue
                 val size = Files.size(file)
                 Files.deleteIfExists(file)
                 total -= size
@@ -109,5 +116,8 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
     companion object {
         /** 500 MiB of clipboard binaries is plenty for a rolling history. */
         const val DEFAULT_MAX_TOTAL_BYTES = 500L * 1024 * 1024
+
+        /** Um dia de carência para o par que estava offline ainda conseguir puxar. */
+        const val DEFAULT_ORPHAN_GRACE_MS = 24L * 60 * 60 * 1000
     }
 }

@@ -46,11 +46,17 @@ object StatusPage {
                 stream.lastTarget.isBlank() -> stream.lastVia
                 else -> "${stream.lastVia} → ${stream.lastTarget}"
             }
+            val reason = if (!stream.lastOk && stream.lastError.isNotBlank()) {
+                """<span class="error">${esc(stream.lastError)}</span>"""
+            } else {
+                ""
+            }
             """
             <div class="row">
               <strong>${esc(streamLabel(stream.id))}</strong>
               <span class="${if (stream.lastOk && stream.lastSyncAt > 0L) "ok" else "muted"}">$state</span>
               <span class="muted">${esc(via)} · ${fmt(stream.lastSyncAt)}</span>
+              $reason
             </div>
             """.trimIndent()
         }
@@ -70,6 +76,7 @@ object StatusPage {
             h2 { font-size: 0.95rem; margin: 22px 0 8px; color: #7dd3c7; text-transform: uppercase; letter-spacing: .04em; }
             .muted { color: #9aa0a6; }
             .ok { color: #81c995; }
+            .error { color: #f28b82; }
             .warn { color: #fdd663; }
             .card { background: #1c1f24; border-radius: 14px; padding: 14px 16px; margin-top: 8px; }
             .row { display: flex; flex-direction: column; gap: 6px; padding: 10px 0; border-bottom: 1px solid #2a2f36; }

@@ -64,12 +64,21 @@ class AndroidClipboardApplier(
             when (item.kind) {
                 ClipboardService.KIND_TEXT -> ClipData.newPlainText("Atena", item.text)
                 else -> {
-                    val file = item.blobId.takeIf { it.isNotBlank() }?.let { blobs.path(it) }
-                        ?: return false
-                    val mime = item.mimeType.ifBlank { "application/octet-stream" }
-                    val uri = stage(file, item.fileName, mime)
-                    staged = uri
-                    ClipData.newUri(context.contentResolver, item.fileName.ifBlank { "Atena" }, uri)
+                    val payloads = item.fileBlobs()
+                    if (payloads.isEmpty()) return false
+                    val uris = payloads.map { blob ->
+                        val path = blob.blobId.takeIf { it.isNotBlank() }?.let { blobs.path(it) }
+                            ?: return false
+                        val mime = blob.mimeType.ifBlank {
+                            item.mimeType.ifBlank { "application/octet-stream" }
+                        }
+                        stage(path, blob.fileName, mime)
+                    }
+                    staged = uris.first()
+                    val label = payloads.first().fileName.ifBlank { "Atena" }
+                    ClipData.newUri(context.contentResolver, label, uris.first()).apply {
+                        uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+                    }
                 }
             }
         }.getOrElse {

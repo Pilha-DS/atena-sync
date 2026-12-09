@@ -42,13 +42,15 @@ class ClipboardService(
     /** Stores one item and returns it with the assigned sequence. */
     fun publish(item: ClipboardItemDto, skipIfEmpty: Boolean = true): ClipboardPublishResponse {
         val text = item.text
-        val blobId = item.blobId.trim()
+        val itemBlobs = item.fileBlobs()
+        val blobId = itemBlobs.firstOrNull()?.blobId?.trim() ?: item.blobId.trim()
         if (skipIfEmpty && text.isEmpty() && blobId.isEmpty()) {
             return ClipboardPublishResponse(stored = false, reason = "empty")
         }
         val kind = normalizeKind(item.kind, text, blobId)
         val size = when {
             item.sizeBytes > 0L -> item.sizeBytes
+            itemBlobs.isNotEmpty() -> itemBlobs.sumOf { it.sizeBytes }
             text.isNotEmpty() -> text.toByteArray(Charsets.UTF_8).size.toLong()
             else -> 0L
         }
@@ -60,6 +62,7 @@ class ClipboardService(
             itemId = item.itemId.ifBlank { UUID.randomUUID().toString() },
             kind = kind,
             blobId = if (skipped) "" else blobId,
+            blobs = if (skipped) emptyList() else itemBlobs,
             originDeviceId = item.originDeviceId.ifBlank { database.deviceId() },
             createdAt = if (item.createdAt > 0L) item.createdAt else now,
             sizeBytes = size,
@@ -114,6 +117,19 @@ class ClipboardService(
                 if (stored.applied) 1 else 0,
                 if (stored.skipped) 1 else 0
             )
+            if (!stored.skipped) {
+                stored.blobs.forEachIndexed { index, blob ->
+                    connection.execute(
+                        """
+                        INSERT INTO clipboard_blobs(
+                            item_id, position, blob_id, file_name, mime_type, size_bytes
+                        ) VALUES(?,?,?,?,?,?)
+                        """.trimIndent(),
+                        stored.itemId, index, blob.blobId, blob.fileName, blob.mimeType,
+                        blob.sizeBytes
+                    )
+                }
+            }
             prune(connection)
             true
         }
@@ -123,6 +139,9 @@ class ClipboardService(
         }
         events?.emit(EVENT_CLIPBOARD_ITEM, stored.itemId)
         log.debug("clipboard item {} ({}) origin={}", stored.itemId, stored.kind, stored.originDeviceId)
+        // Histórico curto: o payload que saiu da janela vira órfão. Fora da
+        // transação de propósito, para o GC não rodar segurando o lock.
+        blobs?.collect(referencedBlobIds())
         return ClipboardPublishResponse(item = stored, stored = true)
     }
 
@@ -136,7 +155,7 @@ class ClipboardService(
             """.trimIndent(),
             since, limit
         ) { row ->
-            row.getLong(1) to row.readItem()
+            row.getLong(1) to connection.readItem(row)
         }
         ClipboardItemsResponse(
             items = rows.map { it.second },
@@ -185,7 +204,7 @@ class ClipboardService(
             ORDER BY sync_seq DESC LIMIT 1
             """.trimIndent(),
             excludingDeviceId
-        ) { it.readItem() }
+        ) { connection.readItem(it) }
     }
 
     fun find(itemId: String): ClipboardItemDto? = database.read { connection ->
@@ -196,23 +215,29 @@ class ClipboardService(
             FROM clipboard_items WHERE item_id = ?
             """.trimIndent(),
             itemId
-        ) { it.readItem() }
+        ) { connection.readItem(it) }
     }
 
     /** Blob ids still referenced by stored items; the GC keeps these. */
     fun referencedBlobIds(): Set<String> = database.read { connection ->
         connection.queryList(
             "SELECT DISTINCT blob_id FROM clipboard_items WHERE blob_id <> ''"
-        ) { it.getString(1) }.toSet()
+        ) { it.getString(1) }.toSet() +
+            connection.queryList(
+                "SELECT DISTINCT blob_id FROM clipboard_blobs WHERE blob_id <> ''"
+            ) { it.getString(1) }
     }
 
-    fun clear() {        database.write { connection ->
+    /**
+     * Limpa o histórico local sem resetar o contador de sequência. Resetar
+     * aqui quebrava o sync de vez: o par guarda um cursor alto e todo item
+     * novo (voltar a 1, 2, 3…) caía abaixo dele e nunca mais era puxado.
+     * A sequência é monotônica de propósito — é ela que ordena o protocolo.
+     */
+    fun clear() {
+        database.write { connection ->
+            connection.execute("DELETE FROM clipboard_blobs")
             connection.execute("DELETE FROM clipboard_items")
-            connection.execute(
-                "INSERT INTO meta(key, value) VALUES(?, '0') " +
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                Database.KEY_CLIPBOARD_SEQ
-            )
         }
         events?.emit(EVENT_CLIPBOARD_STATE, "cleared")
     }
@@ -244,21 +269,39 @@ class ClipboardService(
                 "SELECT sync_seq FROM clipboard_items ORDER BY sync_seq DESC LIMIT 1 OFFSET ?)",
             history
         )
+        connection.execute(
+            "DELETE FROM clipboard_blobs " +
+                "WHERE item_id NOT IN (SELECT item_id FROM clipboard_items)"
+        )
     }
 
-    private fun Row.readItem() = ClipboardItemDto(
-        itemId = getString(2),
-        kind = getString(3),
-        text = getString(4),
-        blobId = getString(5),
-        fileName = getString(6),
-        mimeType = getString(7),
-        sizeBytes = getLong(8),
-        originDeviceId = getString(9),
-        originName = getString(10),
-        createdAt = getLong(11),
-        applied = getInt(12) != 0,
-        skipped = getInt(13) != 0
+    /**
+     * Aplica o limite na hora. Sem isso um histórico menor só valeria no
+     * próximo publish, e um banco já acima do teto ficaria acima até chegar
+     * algo novo.
+     */
+    fun trimHistory() = database.write { connection -> prune(connection) }
+
+    private fun SQLiteDatabase.readItem(row: Row) = ClipboardItemDto(
+        itemId = row.getString(2),
+        kind = row.getString(3),
+        text = row.getString(4),
+        blobId = row.getString(5),
+        fileName = row.getString(6),
+        mimeType = row.getString(7),
+        sizeBytes = row.getLong(8),
+        originDeviceId = row.getString(9),
+        originName = row.getString(10),
+        createdAt = row.getLong(11),
+        applied = row.getInt(12) != 0,
+        skipped = row.getInt(13) != 0,
+        blobs = queryList(
+            """
+            SELECT blob_id, file_name, mime_type, size_bytes
+            FROM clipboard_blobs WHERE item_id = ? ORDER BY position
+            """.trimIndent(),
+            row.getString(2)
+        ) { ClipboardBlobDto(it.getString(1), it.getString(2), it.getString(3), it.getLong(4)) }
     )
 
     companion object {
@@ -270,7 +313,7 @@ class ClipboardService(
         const val KIND_FILES = "files"
 
         const val DEFAULT_MAX_BYTES = 25L * 1024 * 1024
-        const val DEFAULT_HISTORY = 200
+        const val DEFAULT_HISTORY = 10
 
         /**
          * Kind wins over payload when already valid; otherwise infer from the

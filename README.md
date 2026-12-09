@@ -10,8 +10,10 @@ usa Wi‑Fi ou celular conforme os toggles de transporte.
 
 Além das réplicas legadas (notas, agenda, timers), o daemon mantém **streams
 universais** do Protocolo v1 (um snapshot opaco por `app_id` + `atena_id`) e os
-replica **direto entre pares** na LAN ou no AP privado, sem depender do hub. O
-contrato canônico está em [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Connections/blob/main/PROTOCOL.md).
+replica **direto entre pares** na LAN ou no AP privado. Quando nenhum par local
+entrega a rodada, a mesma réplica vai para o hub — mesma convergência, mesmo
+protocolo, um único ponto de configuração. O contrato canônico está em
+[`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Connections/blob/main/PROTOCOL.md).
 
 ## Portas
 
@@ -27,8 +29,8 @@ contrato canônico está em [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Co
 | `lan` | on | Peer mDNS na rede local e AP nos dois sentidos (streams universais) |
 | `ap_host` | **off** | Nós criamos o AP (`nmcli` AP+STA no PC, `LocalOnlyHotspot` no Android) |
 | `ap_join` | on | Entramos no hotspot do outro aparelho |
-| `hub_wifi` | on | Hub quando a rede não é celular (**ponte legada**) |
-| `hub_cellular` | **off** | Hub em dados móveis (**ponte legada**) |
+| `hub_wifi` | on | Hub quando a rede não é celular (legado + streams universais) |
+| `hub_cellular` | **off** | Hub em dados móveis (legado + streams universais) |
 | `p2p_remote` | on | Direto na internet via Hub (presença + rendezvous), com relay de fallback |
 | `wifi_direct` | off | Não implementado |
 | `bluetooth` | off | Não implementado |
@@ -41,10 +43,18 @@ histerese, permanência mínima e cooldown. Os toggles acima só dizem se o mét
 pode entrar na disputa. A tabela e as regras estão em
 [Atena Sync](https://github.com/Pilha-DS/Atena-Connections/blob/main/documents/Atena-Sync.md#seleção-de-transporte-por-peso).
 
-A ponte com o Hub é só para os streams antigos (notas, agenda, timers) e fica
-atrás de `ATENA_SYNC_LEGACY_HUB` (padrão `1`). Os streams universais replicam
-entre pares na LAN/AP em todo ciclo, com custo zero e sem falar com o Hub;
-para desligar a ponte antiga, use `ATENA_SYNC_LEGACY_HUB=0`.
+A ponte com o Hub para os streams antigos (notas, agenda, timers) fica atrás de
+`ATENA_SYNC_LEGACY_HUB` (padrão `1`); para desligá-la, use
+`ATENA_SYNC_LEGACY_HUB=0`. Os streams universais seguem outra regra: replicam
+entre pares na LAN/AP em todo ciclo e só procuram o hub quando o passe local não
+moveu nada, com rodadas espaçadas (`HUB_APP_INTERVAL_MS`, 60 s) que respeitam o
+teto de dados móveis. Os apps continuam em `SERVICE` e nunca recebem URL nem
+token do hub.
+
+Os dois daemons precisam de tokens da **mesma conta** do hub, e o servidor
+precisa servir `/api/v1/apps` (Hub **3.0.0+**). Num hub antigo a lane não roda —
+o `404` é lido como "sem suporte", não como "réplica vazia", então nada é
+publicado pela metade.
 
 Escada no mesmo ciclo: `LAN → hub_wifi → hub_cellular` (pula o que estiver
 desligado ou em backoff).
@@ -78,6 +88,12 @@ Bootstrap opcional: `ATENA_SYNC_TRANSPORTS=lan,hub_wifi`.
 | agenda | `POST /api/v1/tools/agenda/sync`, `POST /v1/streams/agenda/sync` |
 | agenda-timers | `POST /api/v1/tools/agenda/timers/sync`, `POST /v1/streams/agenda-timers/sync` |
 
+Cada stream tem o próprio status em `GET /v1/status` → `streams[]`:
+`id`, `lastSyncAt`, `lastOk`, `lastVia`, `lastTarget`, `lastErrorAt` e
+`lastError` (texto da última falha, em uma linha). O status é por stream, então
+uma falha na agenda não aparece como erro no jotter; e o próximo sucesso devolve
+`lastOk` para `true` sem apagar `lastError`.
+
 Docs ainda **não** entra neste daemon.
 
 ## Streams universais (Protocolo v1)
@@ -110,11 +126,19 @@ empate, o `originDeviceId` lexicograficamente maior (evita ping-pong). Um push
 que perde recebe 200 com o snapshot vencedor. `baseRevision` diferente da
 revisão local → **409** com o snapshot atual (`force: true` ignora).
 
-**Replicação sem hub:** a cada ciclo do orquestrador, `AppReplication` compara
-`(updatedAt, originDeviceId)` de cada stream local com o peer e empurra/puxa
-pelo mesmo contrato, usando a escada LAN/AP existente (`ConnectionManager`,
-`PeerRegistry`, mDNS / `ApPeerProbe`). Nenhum protocolo novo e nenhuma chamada
-ao hub no caminho universal.
+**Replicação em dois passes:** a cada ciclo do orquestrador, `AppReplication`
+compara `(updatedAt, originDeviceId)` de cada stream local com cada peer e
+empurra/puxa pelo mesmo contrato, usando a escada LAN/AP existente
+(`ConnectionManager`, `PeerRegistry`, mDNS / `ApPeerProbe`). Se esse passe não
+moveu nada e o hub está configurado, um segundo passe converge a mesma réplica
+com o hub (`/api/v1/apps/…`) — a `HubAppTransport` é só um transporte a mais, o
+algoritmo é o mesmo. Nenhum protocolo novo.
+
+**Escada de verdade:** uma lane que não alcança o par devolve `null` (não lista
+vazia) e isso conta como **falha** da lane. Sem essa distinção a lane de maior
+score ficaria escolhida para sempre e o fallback `LAN → AP → remoto` nunca
+aconteceria. Após a falha a lane entra em backoff exponencial (5 s até 120 s) e a
+próxima da escada assume.
 
 **Limites:** `ATENA_MAX_SNAPSHOT_KB` (padrão 8192) por snapshot e
 `ATENA_MAX_BLOB_MB` (padrão 256) por arquivo. Binário grande vai por blob.
@@ -171,6 +195,14 @@ teclado, e a escrita chega pelo app/serviço do celular.
 Binários vão por blob endereçado por `sha256` em `<data_dir>/blobs/`: copiar a
 mesma imagem duas vezes não gasta rede nem disco. Acima do teto, o item chega
 como **aviso** (nome + tamanho), sem os bytes.
+
+Uma cópia de **vários arquivos** é **um** item com uma lista `blobs`
+(`blobId`/`fileName`/`mimeType`/`sizeBytes` por arquivo), não um item por
+arquivo — assim o outro lado coloca todos no clipboard de uma vez
+(`text/uri-list` com uma linha por arquivo, no PC; vários `ClipData.Item` no
+celular). `blobId`/`fileName` do item continuam repetindo o primeiro arquivo,
+então um par antigo, que só entende o formato de um blob, recebe esse arquivo em
+vez de nada. O teto (`clipboard_max_bytes`, 25 MiB) vale para a soma do item.
 
 Conteúdo marcado como sensível pelo app de origem não sincroniza: o gerenciador
 de senhas anuncia o alvo `x-kde-passwordManagerHint` e o daemon descarta o item
@@ -737,6 +769,12 @@ faz parte do build deste projeto.
 - Ao abrir o teclado, se o Sync estiver morto o IME dispara
   `com.openappslabs.sync.action.WAKE` (activity invisível) para subir o
   serviço — útil no ColorOS sem abrir o app Sync.
+
+O mesmo `WAKE` é usado pelos apps: antes de cada rodada de sync, o Jotter e a
+Agenda checam `/health` e, se o daemon está parado, pedem que ele suba pelo
+`AtenaSyncWaker` do `atena-sdk-android`. Vale só com o app em primeiro plano
+(o Android 10+ bloqueia abrir Activity em background); com o app fechado, quem
+religa o daemon é o próprio Sync, não o app.
 - Cleartext liberado só para `127.0.0.1`/`localhost`, via
   `network_security_config.xml` do fork; nenhum outro host fala HTTP puro.
 - O painel de clipboard do teclado ganha uma faixa **Atena** com os últimos

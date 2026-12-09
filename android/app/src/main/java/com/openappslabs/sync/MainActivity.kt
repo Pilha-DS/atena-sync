@@ -2,6 +2,16 @@
  * Copyright (c) 2026 Open Apps Labs
  *
  * This file is part of Atena Sync
+ *
+ * Atena Sync is free software: you can redistribute it and/or modify it under the terms of the
+ * GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+ *
+ * Atena Sync is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ * without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ * See the GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along with Atena Sync.
+ * If not, see <https://www.gnu.org/licenses/>.
  */
 
 package com.openappslabs.sync
@@ -18,18 +28,21 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.openappslabs.sync.ui.AtUi
+import com.openappslabs.sync.ui.fillWidth
+import com.openappslabs.sync.ui.Tone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,35 +53,82 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Desktop-parity console: sidebar Dashboard / Sync / Apps + horizontal submenus.
+ * Native console for the local daemon.
+ *
+ * Navigation is a fixed bottom bar (mobile) over one scrollable screen at a
+ * time; sub-screens push onto the same destination, so the back gesture returns
+ * to the destination root instead of jumping between unrelated menus. All data
+ * comes from the daemon snapshot in [refresh]; nothing here invents state.
  */
 class MainActivity : Activity() {
-    private enum class Master { Dashboard, Sync, Clipboard, Notifications, Apps }
-    private enum class DashboardTab { Overview, KeepAlive }
-    private enum class SyncTab { Devices, Requests, Manual, Transports }
+
+    private enum class Destination { Home, Devices, Clipboard, Notifications, Apps, Settings }
+
+    private enum class Route {
+        Home,
+        Devices,
+        DeviceDetail,
+        Requests,
+        Clipboard,
+        Notifications,
+        Apps,
+        Settings,
+        Transports,
+        PrivateNetwork,
+        Diagnostics,
+        KeepAlive,
+        About
+    }
+
     private enum class AppsTab { Connected, Streams }
+
+    private enum class ClipFilter(val label: String) {
+        All("Todos"),
+        Text("Texto"),
+        Image("Imagem"),
+        Files("Arquivo")
+    }
+
+    private enum class HeroState(val title: String, val detail: String, val tone: Tone, val icon: Int) {
+        Active("Sincronização ativa", "Tudo o que você copia chega aos outros dispositivos", Tone.Ok, R.drawable.ic_sync),
+        Connecting("Conectando", "Dispositivo encontrado, fechando o link", Tone.Warning, R.drawable.ic_link),
+        Offline("Sem conexão", "Nenhum transporte alcançou seus dispositivos", Tone.Warning, R.drawable.ic_lan),
+        Unavailable("Serviço indisponível", "O daemon local não respondeu", Tone.Error, R.drawable.ic_alert)
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val ui by lazy { AtUi(this) }
 
-    private var master = Master.Dashboard
-    private var dashboardTab = DashboardTab.Overview
-    private var syncTab = SyncTab.Devices
+    private var destination = Destination.Home
+    private var route = Route.Home
     private var appsTab = AppsTab.Connected
+    private var detailDeviceId: String = ""
+    private var clipFilter = ClipFilter.All
+    private var clipQuery: String = ""
+    private var tokenRevealed = false
+    private var apAdvancedOpen = false
+
     private var refreshInFlight = false
+    private var serviceError: String? = null
+
     /** Last SSID suggested in this session, used by "Esquecer". */
     private var lastApSsid: String = ""
+
     /** Clipboard timestamp already sent, so onResume does not repeat it. */
     private var lastClipboardStamp: Long = 0L
     private val requestNearby = 4201
     private val requestMedia = 4202
     private var openedKeepAliveOnce = false
 
-    private lateinit var masterBar: LinearLayout
-    private lateinit var submenuBar: LinearLayout
+    private lateinit var scroll: ScrollView
     private lateinit var contentBox: LinearLayout
+    private lateinit var clipHistoryBox: LinearLayout
     private lateinit var statusDot: View
     private lateinit var statusText: TextView
+    private val navIcons = LinkedHashMap<Destination, ImageView>()
+    private val navLabels = LinkedHashMap<Destination, TextView>()
+    private val navIconBoxes = LinkedHashMap<Destination, FrameLayout>()
 
     private var lastStatus: StatusResponse? = null
     private var lastPair: PairStatusResponse? = null
@@ -90,107 +150,50 @@ class MainActivity : Activity() {
         }
     }
 
+    // --- lifecycle -------------------------------------------------------
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(color(R.color.bg))
+            setBackgroundColor(ui.color(R.color.bg))
+        }
+        root.addView(buildHeader())
+
+        scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            isFillViewport = false
+            isVerticalScrollBarEnabled = true
+        }
+        contentBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ui.dp(16), ui.dp(6), ui.dp(16), ui.dp(28))
+        }
+        // Tablets: keep a readable column instead of stretching cards edge to edge.
+        val maxContent = ui.dp(760)
+        val available = resources.displayMetrics.widthPixels - ui.dp(32)
+        val contentFrame = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        val statusBarPad = run {
-            val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
-            if (resId > 0) resources.getDimensionPixelSize(resId) else dp(28)
-        }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(color(R.color.surface_elevated))
-            setPadding(dp(16), statusBarPad + dp(8), dp(16), dp(10))
-        }
-        header.addView(
-            TextView(this).apply {
-                text = "Atena Sync"
-                setTextColor(color(R.color.text_primary))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                typeface = Typeface.DEFAULT_BOLD
-            }
-        )
-        header.addView(
-            TextView(this).apply {
-                text = "Console local"
-                setTextColor(color(R.color.text_muted))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(0, dp(2), 0, dp(12))
-            }
-        )
-        masterBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            weightSum = 3f
-        }
-        header.addView(masterBar)
-        root.addView(header)
-        rebuildMasterBar()
-
-        submenuBar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(color(R.color.surface_elevated))
-            setPadding(dp(12), dp(8), dp(12), dp(10))
-            layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        root.addView(submenuBar)
-        root.addView(divider())
-
-        val statusRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(4))
-        }
-        statusDot = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).also { it.marginEnd = dp(8) }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(color(R.color.text_muted))
-            }
-        }
-        statusText = TextView(this).apply {
-            text = "Iniciando…"
-            setTextColor(color(R.color.text_primary))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-        statusRow.addView(statusDot)
-        statusRow.addView(statusText)
-        root.addView(statusRow)
-
-        contentBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(20))
-        }
-        root.addView(
-            ScrollView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    0,
-                    1f
-                )
-                addView(contentBox)
-            }
-        )
-
+        contentBox.layoutParams = FrameLayout.LayoutParams(
+            minOf(maxContent, available),
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).also { it.gravity = Gravity.CENTER_HORIZONTAL }
+        contentFrame.addView(contentBox)
+        scroll.addView(contentFrame)
+        root.addView(scroll)
+        root.addView(buildBottomNav())
         setContentView(root)
 
-        rebuildSubmenu()
-        renderContent()
+        render()
 
         runCatching { SyncForegroundService.start(this) }
             .onFailure {
-                statusText.text = "Falha ao iniciar"
-                (statusDot.background as? GradientDrawable)?.setColor(color(R.color.danger))
+                serviceError = "Falha ao iniciar o serviço local"
+                refreshHeader()
             }
 
         ensureMediaPermission()
@@ -206,6 +209,2012 @@ class MainActivity : Activity() {
         handleShare(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        handler.post(refresh)
+        // Granted from Settings while the app was away: the watcher can start now.
+        SyncApp.serverOrNull()?.onPermissionsChanged()
+        // File managers never open a text field, so the IME bridge cannot see a
+        // copied file. Being in the foreground is what allows this read.
+        handler.post { sendLocalClipboard(false) }
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(refresh)
+        super.onPause()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (route != rootRoute(destination)) {
+            route = rootRoute(destination)
+            detailDeviceId = ""
+            render(resetScroll = true)
+            return
+        }
+        super.onBackPressed()
+    }
+
+    // --- chrome ----------------------------------------------------------
+
+    private fun systemDimen(name: String, fallbackDp: Int): Int {
+        val id = resources.getIdentifier(name, "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else ui.dp(fallbackDp)
+    }
+
+    private fun buildHeader(): View {
+        val statusBar = systemDimen("status_bar_height", 26)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(ui.color(R.color.bg))
+            setPadding(ui.dp(16), statusBar + ui.dp(10), ui.dp(12), ui.dp(6))
+        }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val identity = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        identity.addView(TextView(this).apply {
+            text = "Atena Sync"
+            setTextColor(ui.color(R.color.text_primary))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            includeFontPadding = false
+        })
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, ui.dp(4), 0, 0)
+        }
+        statusDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ui.dp(7), ui.dp(7)).also { it.marginEnd = ui.dp(6) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(ui.color(R.color.text_muted))
+            }
+        }
+        statusText = TextView(this).apply {
+            text = "Iniciando serviço local…"
+            setTextColor(ui.color(R.color.text_muted))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        statusRow.addView(statusDot)
+        statusRow.addView(statusText)
+        identity.addView(statusRow)
+        top.addView(identity)
+        top.addView(ui.iconButton(R.drawable.ic_settings, "Ajustes") { open(Destination.Settings) })
+        header.addView(top)
+        return header
+    }
+
+    private fun buildBottomNav(): View {
+        val navBar = systemDimen("navigation_bar_height", 0)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_bottom_bar)
+            setPadding(ui.dp(4), ui.dp(6), ui.dp(4), ui.dp(6) + navBar)
+        }
+        Destination.entries.forEach { dest ->
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                isClickable = true
+                isFocusable = true
+                minimumHeight = ui.dp(50)
+                contentDescription = destinationLabel(dest)
+                setOnClickListener { open(dest) }
+            }
+            val iconBox = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ui.dp(46), ui.dp(26))
+            }
+            val image = ImageView(this).apply {
+                setImageResource(destinationIcon(dest))
+                layoutParams = FrameLayout.LayoutParams(ui.dp(20), ui.dp(20)).also { it.gravity = Gravity.CENTER }
+            }
+            iconBox.addView(image)
+            val label = TextView(this).apply {
+                text = destinationLabel(dest)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                setPadding(ui.dp(1), ui.dp(3), ui.dp(1), 0)
+            }
+            cell.addView(iconBox)
+            cell.addView(label)
+            navIcons[dest] = image
+            navIconBoxes[dest] = iconBox
+            navLabels[dest] = label
+            bar.addView(cell)
+        }
+        return bar
+    }
+
+    private fun destinationLabel(dest: Destination): String = when (dest) {
+        Destination.Home -> "Início"
+        Destination.Devices -> "Dispositivos"
+        Destination.Clipboard -> "Clipboard"
+        Destination.Notifications -> "Notificações"
+        Destination.Apps -> "Apps"
+        Destination.Settings -> "Ajustes"
+    }
+
+    private fun destinationIcon(dest: Destination): Int = when (dest) {
+        Destination.Home -> R.drawable.ic_home
+        Destination.Devices -> R.drawable.ic_devices
+        Destination.Clipboard -> R.drawable.ic_clipboard
+        Destination.Notifications -> R.drawable.ic_bell
+        Destination.Apps -> R.drawable.ic_apps
+        Destination.Settings -> R.drawable.ic_settings
+    }
+
+    private fun rootRoute(dest: Destination): Route = when (dest) {
+        Destination.Home -> Route.Home
+        Destination.Devices -> Route.Devices
+        Destination.Clipboard -> Route.Clipboard
+        Destination.Notifications -> Route.Notifications
+        Destination.Apps -> Route.Apps
+        Destination.Settings -> Route.Settings
+    }
+
+    private fun destinationFor(target: Route): Destination = when (target) {
+        Route.Home -> Destination.Home
+        Route.Devices, Route.DeviceDetail, Route.Requests -> Destination.Devices
+        Route.Clipboard -> Destination.Clipboard
+        Route.Notifications -> Destination.Notifications
+        Route.Apps -> Destination.Apps
+        Route.Settings, Route.Transports, Route.PrivateNetwork, Route.Diagnostics,
+        Route.KeepAlive, Route.About -> Destination.Settings
+    }
+
+    private fun open(dest: Destination) {
+        destination = dest
+        route = rootRoute(dest)
+        detailDeviceId = ""
+        render(resetScroll = true)
+    }
+
+    private fun go(target: Route) {
+        destination = destinationFor(target)
+        route = target
+        render(resetScroll = true)
+    }
+
+    private fun openDevice(deviceId: String) {
+        detailDeviceId = deviceId
+        destination = Destination.Devices
+        route = Route.DeviceDetail
+        render(resetScroll = true)
+    }
+
+    private fun refreshNav() {
+        Destination.entries.forEach { dest ->
+            val selected = dest == destination
+            val tint = ui.color(if (selected) R.color.accent else R.color.text_muted)
+            navIcons[dest]?.setColorFilter(tint, android.graphics.PorterDuff.Mode.SRC_IN)
+            navLabels[dest]?.setTextColor(tint)
+            navLabels[dest]?.typeface = Typeface.create(
+                "sans-serif-medium",
+                if (selected) Typeface.BOLD else Typeface.NORMAL
+            )
+            navIconBoxes[dest]?.background = if (selected) {
+                ContextCompat.getDrawable(this, R.drawable.bg_nav_selected)
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun refreshHeader() {
+        val status = lastStatus
+        val (label, tone) = when {
+            serviceError != null -> "Serviço local indisponível" to Tone.Error
+            status == null -> "Iniciando serviço local…" to Tone.Warning
+            else -> "Serviço local ativo" to Tone.Ok
+        }
+        val device = status?.deviceName.orEmpty().ifBlank { null }
+        statusText.text = if (device != null) "$label · $device" else label
+        (statusDot.background as? GradientDrawable)?.setColor(ui.toneColor(tone))
+    }
+
+    // --- rendering -------------------------------------------------------
+
+    private fun render(resetScroll: Boolean = false) {
+        val keepY = if (resetScroll) 0 else scroll.scrollY
+        contentBox.removeAllViews()
+        when (route) {
+            Route.Home -> renderHome()
+            Route.Devices -> renderDevices()
+            Route.DeviceDetail -> renderDeviceDetail()
+            Route.Requests -> renderRequests()
+            Route.Clipboard -> renderClipboard()
+            Route.Notifications -> renderNotifications()
+            Route.Apps -> renderApps()
+            Route.Settings -> renderSettings()
+            Route.Transports -> renderTransports()
+            Route.PrivateNetwork -> renderPrivateNetwork()
+            Route.Diagnostics -> renderDiagnostics()
+            Route.KeepAlive -> renderKeepAlive()
+            Route.About -> renderAbout()
+        }
+        refreshNav()
+        refreshHeader()
+        scroll.post { scroll.scrollTo(0, keepY) }
+    }
+
+    private fun anyInputFocused(): Boolean {
+        val focused = currentFocus ?: return false
+        return focused is EditText && focused.isShown && focused.windowToken != null
+    }
+
+    private fun pageHeader(
+        titleText: String,
+        subtitleText: String? = null,
+        back: Boolean = false,
+        actions: LinearLayout.() -> Unit = {}
+    ): View {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, ui.dp(6), 0, ui.dp(10))
+        }
+        if (back) {
+            header.addView(ui.iconButton(R.drawable.ic_chevron_left, "Voltar") {
+                route = rootRoute(destination)
+                render(resetScroll = true)
+            })
+            header.addView(ui.spacer(0, 10))
+        }
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(ui.title(titleText))
+        if (!subtitleText.isNullOrBlank()) {
+            texts.addView(ui.spacer(3))
+            texts.addView(ui.subtitle(subtitleText))
+        }
+        header.addView(texts)
+        val actionBar = ui.row().apply { gravity = Gravity.END }
+        actionBar.actions()
+        header.addView(actionBar)
+        return header
+    }
+
+    private fun cardHeader(titleText: String, subtitleText: String? = null): View {
+        val box = ui.column()
+        box.addView(ui.sectionTitle(titleText))
+        if (!subtitleText.isNullOrBlank()) {
+            box.addView(ui.spacer(3))
+            box.addView(ui.subtitle(subtitleText))
+        }
+        return box
+    }
+
+    private fun sectionLabel(text: String, topDp: Int = 20): View {
+        val box = ui.column().apply { setPadding(0, ui.dp(topDp), 0, ui.dp(8)) }
+        box.addView(ui.label(text.uppercase(Locale.getDefault())))
+        return box
+    }
+
+    // --- home ------------------------------------------------------------
+
+    private fun renderHome() {
+        val status = lastStatus
+        contentBox.addView(
+            pageHeader(
+                titleText = "Início",
+                subtitleText = status?.let { st ->
+                    "${st.deviceName.ifBlank { "Este aparelho" }} · versão ${st.version}"
+                } ?: "Conectando ao serviço local…",
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+
+        if (SurvivalGuide.needsAttention(this)) {
+            val warn = ui.surfaceCard(14)
+            warn.addView(ui.row().apply {
+                addView(ui.icon(R.drawable.ic_alert, 18, ui.color(R.color.warning)))
+                addView(ui.spacer(0, 10))
+                addView(ui.body("O Sync pode parar em segundo plano").also {
+                    it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+            })
+            warn.addView(ui.spacer(6))
+            warn.addView(ui.muted("Faltam permissões de notificação, bateria ou inicialização automática."))
+            warn.addView(ui.spacer(10))
+            warn.addView(ui.secondaryButton("Abrir checklist", iconRes = R.drawable.ic_shield) {
+                go(Route.KeepAlive)
+            })
+            contentBox.addView(warn)
+            contentBox.addView(ui.spacer(12))
+        }
+
+        renderHeroCard()
+        contentBox.addView(ui.spacer(12))
+        renderSummaryGrid()
+        contentBox.addView(ui.spacer(20))
+        renderActiveConnections()
+        contentBox.addView(ui.spacer(20))
+        renderQuickActions()
+        contentBox.addView(ui.spacer(20))
+        renderActivityCard()
+        contentBox.addView(ui.spacer(16))
+        contentBox.addView(
+            ui.muted("Interface e daemon são processos separados: fechar esta tela não interrompe a sincronização.")
+                .also { it.gravity = Gravity.CENTER }
+        )
+    }
+
+    private fun renderHeroCard() {
+        val status = lastStatus
+        val activeLinks = status?.links.orEmpty().filter { it.available }
+        val state = when {
+            serviceError != null || status == null -> HeroState.Unavailable
+            activeLinks.isNotEmpty() -> HeroState.Active
+            status.peers.isNotEmpty() -> HeroState.Connecting
+            else -> HeroState.Offline
+        }
+        val card = ui.surfaceCard(16)
+        val head = ui.row()
+        head.addView(ui.avatar(state.icon, 46, ui.toneColor(state.tone)))
+        head.addView(ui.spacer(0, 12))
+        val titleColumn = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleColumn.addView(ui.body(state.title).also {
+            it.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        titleColumn.addView(ui.spacer(2))
+        val connected = activeLinks.mapNotNull { it.peerDeviceId }.distinct().size
+        titleColumn.addView(ui.subtitle(
+            if (connected > 0) "$connected dispositivo(s) conectado(s) · ${state.detail}" else state.detail
+        ))
+        head.addView(titleColumn)
+        card.addView(head)
+        card.addView(ui.spacer(12))
+        card.addView(ui.divider(0))
+        card.addView(ui.spacer(8))
+
+        val preferred = activeLinks.firstOrNull()
+        card.addView(ui.kvRow("Serviço local", if (status != null && serviceError == null) "Ativo" else "Indisponível"))
+        card.addView(ui.kvRow("Rede atual", humanNetwork(status?.network.orEmpty())))
+        card.addView(ui.kvRow("Transporte ativo", preferred?.let { humanLane(it) } ?: "—"))
+        card.addView(ui.kvRow("Última sincronização", lastHistory.maxByOrNull { it.t }?.let { fmt(it.t) } ?: "—"))
+        contentBox.addView(card)
+    }
+
+    private fun renderSummaryGrid() {
+        val status = lastStatus
+        val connected = status?.links.orEmpty().filter { it.available }
+            .mapNotNull { it.peerDeviceId }.distinct().size
+        val paired = lastPair?.pairedDeviceIds?.size ?: 0
+        val requests = lastPair?.inbox?.size ?: 0
+        val clips = lastClipboardState.items
+        val items = listOf(
+            SummaryItem(R.drawable.ic_link, "$connected", "Conectados", Tone.Ok) { open(Destination.Devices) },
+            SummaryItem(R.drawable.ic_devices, "$paired", "Vinculados", Tone.Neutral) { open(Destination.Devices) },
+            SummaryItem(R.drawable.ic_bell, "$requests", "Solicitações", if (requests > 0) Tone.Warning else Tone.Neutral) {
+                go(Route.Requests)
+            },
+            SummaryItem(R.drawable.ic_clipboard, "$clips", "No clipboard", Tone.Neutral) { open(Destination.Clipboard) }
+        )
+        contentBox.addView(statGrid(items))
+    }
+
+    private data class SummaryItem(
+        val icon: Int,
+        val value: String,
+        val label: String,
+        val tone: Tone,
+        val onClick: () -> Unit
+    )
+
+    private fun statGrid(items: List<SummaryItem>): View {
+        val wrapper = ui.column()
+        items.chunked(2).forEachIndexed { rowIndex, rowItems ->
+            if (rowIndex > 0) wrapper.addView(ui.spacer(8))
+            val row = ui.row().apply { weightSum = 2f }
+            rowItems.forEachIndexed { index, item ->
+                if (index > 0) row.addView(ui.spacer(0, 8))
+                row.addView(statCard(item))
+            }
+            if (rowItems.size == 1) {
+                row.addView(ui.spacer(0, 8).also { filler ->
+                    (filler.layoutParams as LinearLayout.LayoutParams).weight = 1f
+                })
+            }
+            wrapper.addView(row)
+        }
+        return wrapper
+    }
+
+    private fun statCard(item: SummaryItem): View {
+        val card = ui.surfaceCard(12)
+        card.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        card.isClickable = true
+        card.isFocusable = true
+        card.setOnClickListener { item.onClick() }
+        val head = ui.row()
+        head.addView(ui.icon(item.icon, 16, ui.toneColor(item.tone)))
+        head.addView(ui.spacer(0, 8))
+        head.addView(ui.label(item.label.uppercase(Locale.getDefault())).also {
+            it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        card.addView(head)
+        card.addView(ui.spacer(6))
+        card.addView(ui.body(item.value).also {
+            it.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        return card
+    }
+
+    private fun renderActiveConnections() {
+        val header = ui.row()
+        header.addView(ui.sectionTitle("Conexões ativas").also {
+            it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val links = lastStatus?.links.orEmpty().filter { it.available }
+        if (links.isNotEmpty()) {
+            header.addView(ui.pill("${links.size}", Tone.Ok))
+        }
+        contentBox.addView(header)
+        contentBox.addView(ui.spacer(8))
+
+        if (links.isEmpty()) {
+            contentBox.addView(emptyCard(
+                R.drawable.ic_lan,
+                "Nenhuma conexão ativa",
+                "Abra o PC na mesma rede ou configure o hub em Ajustes."
+            ))
+            return
+        }
+        val card = ui.surfaceCard(0)
+        links.forEachIndexed { index, link ->
+            if (index > 0) card.addView(ui.divider(0))
+            card.addView(connectionRow(link))
+        }
+        contentBox.addView(card)
+    }
+
+    private fun connectionRow(link: LinkDto): View {
+        val peerId = link.peerDeviceId.orEmpty()
+        val peer = peerById(peerId)
+        val name = peer?.deviceName?.ifBlank { null } ?: "Dispositivo ${peerId.take(6).ifBlank { "?" }}"
+        val row = ui.row().apply {
+            setPadding(ui.dp(14), ui.dp(12), ui.dp(12), ui.dp(12))
+            isClickable = peerId.isNotBlank()
+            isFocusable = peerId.isNotBlank()
+            if (peerId.isNotBlank()) setOnClickListener { openDevice(peerId) }
+        }
+        row.addView(ui.avatar(deviceIcon(peer), 38))
+        row.addView(ui.spacer(0, 12))
+        val texts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(ui.body(name).also {
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        texts.addView(ui.spacer(3))
+        texts.addView(ui.subtitle(
+            listOfNotNull(
+                humanLane(link),
+                link.directions?.outbound?.latencyMs?.let { "${it} ms" },
+                link.directions?.outbound?.bytesPerSec?.takeIf { it > 1 }?.let { "↑ ${humanRate(it)}" },
+                link.directions?.inbound?.bytesPerSec?.takeIf { it > 1 }?.let { "↓ ${humanRate(it)}" }
+            ).joinToString(" · ")
+        ))
+        row.addView(texts)
+        if (peerId.isNotBlank()) {
+            row.addView(ui.icon(R.drawable.ic_chevron_right, 16, ui.color(R.color.text_muted)))
+        }
+        return row
+    }
+
+    private fun renderQuickActions() {
+        contentBox.addView(ui.sectionTitle("Ações rápidas"))
+        contentBox.addView(ui.spacer(8))
+        val grid = ui.column()
+        val first = ui.row().apply { weightSum = 2f }
+        first.addView(ui.primaryButton("Vincular dispositivo", iconRes = R.drawable.ic_plus) {
+            openPairingDialog()
+        }.also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        first.addView(ui.spacer(0, 8))
+        first.addView(ui.secondaryButton("Enviar clipboard", iconRes = R.drawable.ic_send) {
+            sendLocalClipboard(true)
+        }.also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        grid.addView(first)
+        grid.addView(ui.spacer(8))
+        val second = ui.row().apply { weightSum = 2f }
+        second.addView(ui.secondaryButton("Abrir clipboard", iconRes = R.drawable.ic_clipboard) {
+            open(Destination.Clipboard)
+        }.also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        second.addView(ui.spacer(0, 8))
+        second.addView(ui.secondaryButton("Gerenciar conexões", iconRes = R.drawable.ic_devices) {
+            open(Destination.Devices)
+        }.also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        grid.addView(second)
+        contentBox.addView(grid)
+    }
+
+    private fun renderActivityCard() {
+        val card = ui.surfaceCard(14)
+        val header = ui.row()
+        val texts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(ui.sectionTitle("Atividade de sincronização"))
+        texts.addView(ui.spacer(2))
+        texts.addView(ui.subtitle("Amostras desde o início do daemon"))
+        header.addView(texts)
+        header.addView(ui.pill("${lastHistory.size} amostras", Tone.Neutral))
+        card.addView(header)
+        card.addView(ui.spacer(10))
+        card.addView(HistoryChartView(this, lastHistory).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(170))
+        })
+        card.addView(ui.spacer(4))
+        card.addView(ui.muted("jotter · agenda · agenda-timers"))
+        contentBox.addView(card)
+    }
+
+    // --- devices ---------------------------------------------------------
+
+    private fun renderDevices() {
+        val pair = lastPair
+        val unpaired = pair?.nearby.orEmpty().filter { !it.paired }
+        contentBox.addView(
+            pageHeader(
+                titleText = "Dispositivos",
+                subtitleText = "${pair?.pairedDeviceIds?.size ?: 0} vinculado(s) · ${unpaired.size} disponível(is)",
+                actions = {
+                    addView(ui.iconButton(
+                        R.drawable.ic_bell,
+                        "Solicitações de pareamento",
+                        badge = pair?.inbox?.size ?: 0
+                    ) { go(Route.Requests) })
+                    addView(ui.spacer(0, 8))
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+        contentBox.addView(ui.primaryButton("Vincular dispositivo", iconRes = R.drawable.ic_plus) {
+            openPairingDialog()
+        }.fillWidth())
+        contentBox.addView(ui.spacer(12))
+
+        val inbox = pair?.inbox.orEmpty()
+        if (inbox.isNotEmpty()) {
+            val warn = ui.surfaceCard(14).apply {
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { go(Route.Requests) }
+            }
+            val row = ui.row()
+            row.addView(ui.icon(R.drawable.ic_bell, 18, ui.color(R.color.warning)))
+            row.addView(ui.spacer(0, 10))
+            row.addView(ui.body(
+                if (inbox.size == 1) "1 solicitação de pareamento" else "${inbox.size} solicitações de pareamento"
+            ).also {
+                it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+            row.addView(ui.icon(R.drawable.ic_chevron_right, 16, ui.color(R.color.text_muted)))
+            warn.addView(row)
+            contentBox.addView(warn)
+            contentBox.addView(ui.spacer(16))
+        }
+
+        contentBox.addView(sectionLabel("Dispositivos vinculados", topDp = 4))
+        val paired = pair?.pairedDevices.orEmpty()
+        if (paired.isEmpty()) {
+            contentBox.addView(emptyCard(
+                R.drawable.ic_devices,
+                "Nenhum dispositivo vinculado",
+                "Vincule o PC para começar a sincronizar."
+            ))
+        } else {
+            val card = ui.surfaceCard(0)
+            paired.forEachIndexed { index, peer ->
+                if (index > 0) card.addView(ui.divider(0))
+                card.addView(deviceRowView(peer))
+            }
+            contentBox.addView(card)
+        }
+
+        contentBox.addView(sectionLabel("Disponíveis na rede"))
+        if (unpaired.isEmpty()) {
+            contentBox.addView(emptyCard(
+                R.drawable.ic_wifi,
+                "Ninguém visível agora",
+                "PC e celular precisam estar na mesma rede (sem guest/VLAN)."
+            ))
+        } else {
+            val card = ui.surfaceCard(0)
+            unpaired.forEachIndexed { index, peer ->
+                if (index > 0) card.addView(ui.divider(0))
+                val row = ui.row().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(12), ui.dp(12)) }
+                row.addView(ui.avatar(deviceIcon(peer), 38))
+                row.addView(ui.spacer(0, 12))
+                val texts = ui.column().apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                texts.addView(ui.body(peer.deviceName.ifBlank { peer.deviceId.take(8) }).also {
+                    it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                })
+                texts.addView(ui.subtitle("Visível · ${peer.host}:${peer.port}"))
+                row.addView(texts)
+                row.addView(ui.secondaryButton("Vincular") { runPairAction("request", peer.deviceId) })
+                card.addView(row)
+            }
+            contentBox.addView(card)
+        }
+
+        contentBox.addView(ui.spacer(20))
+        val apCard = ui.surfaceCard(14)
+        apCard.addView(cardHeader("Rede privada", "Conexão direta hospedada pelo PC"))
+        apCard.addView(ui.spacer(8))
+        apCard.addView(ui.secondaryButton("Gerenciar rede privada", iconRes = R.drawable.ic_lock) {
+            go(Route.PrivateNetwork)
+        })
+        contentBox.addView(apCard)
+    }
+
+    private fun deviceRowView(peer: PeerDto): View {
+        val link = linkFor(peer.deviceId)
+        val connected = link != null && link.available
+        val row = ui.row().apply {
+            setPadding(ui.dp(14), ui.dp(12), ui.dp(12), ui.dp(12))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { openDevice(peer.deviceId) }
+        }
+        row.addView(ui.avatar(deviceIcon(peer), 40))
+        row.addView(ui.spacer(0, 12))
+        val texts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val nameRow = ui.row()
+        nameRow.addView(ui.body(peer.deviceName.ifBlank { peer.deviceId.take(8) }).also {
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        nameRow.addView(ui.spacer(0, 8))
+        nameRow.addView(ui.pill(if (connected) "Conectado" else "Offline", if (connected) Tone.Ok else Tone.Neutral))
+        texts.addView(nameRow)
+        texts.addView(ui.spacer(3))
+        texts.addView(ui.subtitle(deviceMetrics(peer, link)))
+        row.addView(texts)
+        row.addView(ui.icon(R.drawable.ic_chevron_right, 16, ui.color(R.color.text_muted)))
+        return row
+    }
+
+    private fun deviceMetrics(peer: PeerDto, link: LinkDto?): String {
+        if (link == null) return pairedSubtitle(peer.host, peer.port)
+        val parts = mutableListOf(humanLane(link))
+        link.directions?.outbound?.latencyMs?.let { parts += "${it} ms" }
+        link.directions?.outbound?.bytesPerSec?.takeIf { it > 1 }?.let { parts += "↑ ${humanRate(it)}" }
+        link.directions?.inbound?.bytesPerSec?.takeIf { it > 1 }?.let { parts += "↓ ${humanRate(it)}" }
+        return parts.joinToString(" · ")
+    }
+
+    private fun renderDeviceDetail() {
+        val peer = peerById(detailDeviceId)
+        val link = linkFor(detailDeviceId)
+        val paired = lastPair?.pairedDeviceIds?.contains(detailDeviceId) == true
+        contentBox.addView(
+            pageHeader(
+                titleText = peer?.deviceName?.ifBlank { null } ?: "Dispositivo",
+                subtitleText = if (paired) "Vinculado a este aparelho" else "Disponível na rede",
+                back = true,
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+        val connected = link != null && link.available
+        val card = ui.surfaceCard(16)
+        val head = ui.row()
+        head.addView(ui.avatar(deviceIcon(peer), 46))
+        head.addView(ui.spacer(0, 12))
+        val texts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(ui.body(peer?.deviceName?.ifBlank { null } ?: "Dispositivo").also {
+            it.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        texts.addView(ui.spacer(4))
+        texts.addView(ui.pill(if (connected) "Conectado" else "Offline", if (connected) Tone.Ok else Tone.Neutral))
+        head.addView(texts)
+        card.addView(head)
+        card.addView(ui.spacer(12))
+        card.addView(ui.divider(0))
+        card.addView(ui.spacer(8))
+        card.addView(ui.kvRow("Identificador", detailDeviceId.ifBlank { "—" }, mono = true))
+        card.addView(ui.kvRow("Endereço IP", peer?.host?.ifBlank { "—" } ?: "—", mono = true))
+        card.addView(ui.kvRow("Porta", peer?.port?.takeIf { it > 0 }?.toString() ?: "—", mono = true))
+        card.addView(ui.kvRow("Transporte", link?.let { humanLane(it) } ?: "—"))
+        card.addView(ui.kvRow(
+            "Latência de envio",
+            link?.directions?.outbound?.latencyMs?.let { "$it ms" } ?: "—"
+        ))
+        card.addView(ui.kvRow(
+            "Latência de recebimento",
+            link?.directions?.inbound?.latencyMs?.let { "$it ms" } ?: "—"
+        ))
+        card.addView(ui.kvRow(
+            "Velocidade de envio",
+            link?.directions?.outbound?.bytesPerSec?.takeIf { it > 1 }?.let { humanRate(it) } ?: "—"
+        ))
+        card.addView(ui.kvRow(
+            "Velocidade de recebimento",
+            link?.directions?.inbound?.bytesPerSec?.takeIf { it > 1 }?.let { humanRate(it) } ?: "—"
+        ))
+        card.addView(ui.kvRow("Última atividade", peer?.lastSeenAt?.takeIf { it > 0 }?.let { fmt(it) } ?: "—"))
+        contentBox.addView(card)
+
+        contentBox.addView(ui.spacer(16))
+        contentBox.addView(ui.secondaryButton("Fazer novo pedido de vínculo", iconRes = R.drawable.ic_link) {
+            runPairAction("request", detailDeviceId)
+        })
+        contentBox.addView(ui.spacer(8))
+        contentBox.addView(ui.secondaryButton("Copiar identificador", iconRes = R.drawable.ic_copy) {
+            ui.copyToClipboard("Atena device id", detailDeviceId)
+        })
+        contentBox.addView(ui.spacer(16))
+        contentBox.addView(ui.note(
+            "Desvincular ou cancelar um pedido ainda não é suportado pelo daemon. " +
+                "Para trocar o vínculo, gere um novo token em Vincular dispositivo.",
+            Tone.Neutral
+        ))
+    }
+
+    private fun renderRequests() {
+        val pair = lastPair
+        contentBox.addView(
+            pageHeader(
+                titleText = "Solicitações",
+                subtitleText = "Pareamento entre este aparelho e outros",
+                back = true,
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+        contentBox.addView(sectionLabel("Recebidas", topDp = 0))
+        if (pair == null || pair.inbox.isEmpty()) {
+            contentBox.addView(emptyCard(R.drawable.ic_bell, "Nenhuma solicitação", "Pedidos de pareamento aparecem aqui."))
+        } else {
+            pair.inbox.forEach { offer ->
+                val card = ui.surfaceCard(14)
+                val head = ui.row()
+                head.addView(ui.avatar(R.drawable.ic_devices, 38))
+                head.addView(ui.spacer(0, 12))
+                val texts = ui.column().apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                texts.addView(ui.body(offer.fromDeviceName.ifBlank { offer.fromDeviceId.take(8) }).also {
+                    it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                })
+                texts.addView(ui.subtitle("Quer vincular · ${fmt(offer.at)}"))
+                head.addView(texts)
+                card.addView(head)
+                card.addView(ui.spacer(10))
+                val actions = ui.row().apply { weightSum = 2f }
+                actions.addView(ui.primaryButton("Aceitar") { runPairAction("accept", offer.fromDeviceId) }
+                    .also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+                actions.addView(ui.spacer(0, 8))
+                actions.addView(ui.secondaryButton("Recusar") { runPairAction("reject", offer.fromDeviceId) }
+                    .also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+                card.addView(actions)
+                contentBox.addView(card)
+                contentBox.addView(ui.spacer(8))
+            }
+        }
+
+        contentBox.addView(sectionLabel("Enviadas", topDp = 16))
+        if (pair == null || pair.outgoing.isEmpty()) {
+            contentBox.addView(emptyCard(R.drawable.ic_send, "Nada enviado", "Pedidos feitos por este aparelho aparecem aqui."))
+        } else {
+            val card = ui.surfaceCard(0)
+            pair.outgoing.forEachIndexed { index, offer ->
+                if (index > 0) card.addView(ui.divider(0))
+                val row = ui.row().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12)) }
+                row.addView(ui.avatar(R.drawable.ic_send, 36))
+                row.addView(ui.spacer(0, 12))
+                val texts = ui.column().apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                texts.addView(ui.body("Aguardando aceite").also {
+                    it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                })
+                texts.addView(ui.subtitle("${offer.fromDeviceName.ifBlank { "peer" }} · ${fmt(offer.at)}"))
+                row.addView(texts)
+                row.addView(ui.pill("Pendente", Tone.Warning))
+                card.addView(row)
+            }
+            contentBox.addView(card)
+            contentBox.addView(ui.spacer(12))
+            contentBox.addView(ui.note(
+                "Cancelar um pedido enviado ainda não é suportado pelo daemon; " +
+                    "o pedido expira quando o outro lado recusa.",
+                Tone.Neutral
+            ))
+        }
+    }
+
+    // --- clipboard -------------------------------------------------------
+
+    private fun renderClipboard() {
+        val cs = lastClipboardState
+        contentBox.addView(
+            pageHeader(
+                titleText = "Clipboard",
+                subtitleText = when {
+                    !cs.enabled -> "Desligado neste daemon"
+                    cs.paused -> "Sincronização pausada"
+                    else -> "Histórico compartilhado com seus dispositivos"
+                },
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+
+        val control = ui.surfaceCard(16)
+        val toggleRow = ui.row()
+        val texts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(ui.body(if (cs.paused) "Sincronização pausada" else "Sincronização ativa").also {
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        texts.addView(ui.spacer(2))
+        texts.addView(ui.subtitle(if (cs.paused) "Nada entra nem sai" else "Texto, imagem e arquivo"))
+        toggleRow.addView(texts)
+        toggleRow.addView(android.widget.Switch(this).apply {
+            isChecked = !cs.paused
+            isEnabled = cs.enabled
+            setOnCheckedChangeListener { _, checked ->
+                val server = SyncApp.serverOrNull() ?: return@setOnCheckedChangeListener
+                uiScope.launch {
+                    withContext(Dispatchers.IO) { runCatching { server.clipboard()?.setPaused(!checked) } }
+                    refreshAsync()
+                }
+            }
+        })
+        control.addView(toggleRow)
+        control.addView(ui.spacer(10))
+        control.addView(ui.divider(0))
+        control.addView(ui.spacer(6))
+        control.addView(ui.kvRow("Itens", "${cs.items}"))
+        control.addView(ui.kvRow("Armazenamento", humanBytes(cs.bytes)))
+        control.addView(ui.kvRow("Limite por item", humanBytes(cs.maxBytes)))
+        control.addView(ui.spacer(10))
+        val actions = ui.row().apply { weightSum = 2f }
+        actions.addView(ui.primaryButton("Enviar clipboard", iconRes = R.drawable.ic_send) {
+            sendLocalClipboard(true)
+        }.also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        actions.addView(ui.spacer(0, 8))
+        actions.addView(ui.secondaryButton("Limpar histórico", iconRes = R.drawable.ic_trash) {
+            ui.confirm(
+                "Limpar histórico do clipboard",
+                "Todos os itens sincronizados serão removidos deste aparelho. Não há como desfazer.",
+                "Limpar",
+                destructive = true
+            ) {
+                val server = SyncApp.serverOrNull() ?: return@confirm
+                uiScope.launch {
+                    withContext(Dispatchers.IO) { runCatching { server.clipboard()?.clear() } }
+                    ui.toast("Histórico limpo")
+                    refreshAsync()
+                }
+            }
+        }.also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        control.addView(actions)
+        contentBox.addView(control)
+
+        contentBox.addView(ui.spacer(10))
+        contentBox.addView(ui.note(
+            "O Android só deixa o app ler o clipboard em primeiro plano. " +
+                "Ao abrir esta tela o conteúdo copiado é enviado; em segundo plano quem envia é o teclado Atena.",
+            Tone.Neutral
+        ))
+
+        contentBox.addView(ui.spacer(16))
+        contentBox.addView(ui.searchField("Pesquisar no histórico", clipQuery) {
+            clipQuery = it
+            renderClipHistory()
+        })
+        contentBox.addView(ui.spacer(8))
+        val chips = ui.row()
+        ClipFilter.entries.forEachIndexed { index, filter ->
+            if (index > 0) chips.addView(ui.spacer(0, 8))
+            chips.addView(ui.chip(filter.label, clipFilter == filter) {
+                clipFilter = filter
+                render(resetScroll = false)
+            })
+        }
+        contentBox.addView(chips)
+
+        clipHistoryBox = ui.column()
+        contentBox.addView(ui.spacer(12))
+        contentBox.addView(clipHistoryBox)
+        renderClipHistory()
+    }
+
+    /** Only the history list is rebuilt while the user types in the search box. */
+    private fun renderClipHistory() {
+        if (!::clipHistoryBox.isInitialized) return
+        clipHistoryBox.removeAllViews()
+        val items = filteredClipboard()
+        if (items.isEmpty()) {
+            clipHistoryBox.addView(emptyCard(
+                R.drawable.ic_clipboard,
+                if (clipQuery.isBlank() && clipFilter == ClipFilter.All) {
+                    "Seu histórico está vazio"
+                } else {
+                    "Nada encontrado"
+                },
+                if (clipQuery.isBlank() && clipFilter == ClipFilter.All) {
+                    "Copie algo no PC ou toque em Enviar clipboard para começar."
+                } else {
+                    "Tente outro termo ou troque o filtro de tipo."
+                }
+            ))
+            return
+        }
+        val card = ui.surfaceCard(0)
+        items.forEachIndexed { index, item ->
+            if (index > 0) card.addView(ui.divider(0))
+            card.addView(clipboardRow(item))
+        }
+        clipHistoryBox.addView(card)
+    }
+
+    private fun filteredClipboard(): List<ClipboardItemDto> {
+        val query = clipQuery.trim().lowercase(Locale.getDefault())
+        return lastClipboardItems.asReversed().filter { item ->
+            val kindOk = when (clipFilter) {
+                ClipFilter.All -> true
+                ClipFilter.Text -> item.kind == ClipboardService.KIND_TEXT
+                ClipFilter.Image -> item.kind == ClipboardService.KIND_IMAGE
+                ClipFilter.Files -> item.kind == ClipboardService.KIND_FILES
+            }
+            if (!kindOk) return@filter false
+            if (query.isBlank()) return@filter true
+            item.text.lowercase(Locale.getDefault()).contains(query) ||
+                item.fileName.lowercase(Locale.getDefault()).contains(query) ||
+                item.originName.lowercase(Locale.getDefault()).contains(query)
+        }
+    }
+
+    private fun clipboardRow(item: ClipboardItemDto): View {
+        val row = ui.row().apply {
+            setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { openClipboardItem(item) }
+        }
+        row.addView(ui.avatar(kindIcon(item.kind), 38))
+        row.addView(ui.spacer(0, 12))
+        val texts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val preview = when (item.kind) {
+            ClipboardService.KIND_IMAGE -> "Imagem · ${item.fileName.ifBlank { "clipboard" }}"
+            ClipboardService.KIND_FILES -> "Arquivo · ${item.fileName.ifBlank { "arquivo" }}"
+            else -> item.text.take(140).ifBlank { "(vazio)" }
+        }
+        texts.addView(ui.body(preview).also {
+            it.maxLines = 2
+            it.ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        texts.addView(ui.spacer(3))
+        texts.addView(ui.subtitle(
+            listOfNotNull(
+                item.originName.ifBlank { item.originDeviceId.take(8) }.ifBlank { "desconhecido" },
+                fmt(item.createdAt),
+                item.sizeBytes.takeIf { it > 0 }?.let { humanBytes(it) },
+                if (item.skipped) "grande demais" else null
+            ).joinToString(" · ")
+        ))
+        row.addView(texts)
+        row.addView(ui.pill(kindLabel(item.kind), Tone.Neutral))
+        return row
+    }
+
+    private fun openClipboardItem(item: ClipboardItemDto) {
+        ui.dialog(kindLabel(item.kind)) { _, parent ->
+            if (item.kind == ClipboardService.KIND_TEXT) {
+                val textScroll = ScrollView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ui.dp(160)
+                    )
+                    addView(ui.mono(item.text.ifBlank { "(vazio)" }, 12.5f).apply {
+                        setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8))
+                    })
+                }
+                parent.addView(textScroll)
+            } else {
+                parent.addView(ui.body(item.fileName.ifBlank { "arquivo" }))
+            }
+            parent.addView(ui.spacer(10))
+            parent.addView(ui.kvRow("Origem", item.originName.ifBlank { item.originDeviceId.take(8) }.ifBlank { "—" }))
+            parent.addView(ui.kvRow("Data", fmt(item.createdAt)))
+            parent.addView(ui.kvRow("Tamanho", if (item.sizeBytes > 0) humanBytes(item.sizeBytes) else "—"))
+            parent.addView(ui.kvRow("Tipo", item.mimeType.ifBlank { "—" }))
+            parent.addView(ui.spacer(12))
+            val actions = ui.row().apply { weightSum = 2f }
+            if (item.kind == ClipboardService.KIND_TEXT) {
+                actions.addView(ui.primaryButton("Copiar") {
+                    val manager = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    manager.setPrimaryClip(android.content.ClipData.newPlainText("Atena", item.text))
+                    ui.toast("Copiado")
+                }.also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+                actions.addView(ui.spacer(0, 8))
+            }
+            actions.addView(ui.secondaryButton("Reenviar") {
+                val sync = SyncApp.serverOrNull()?.clipboardSync() ?: run {
+                    ui.toast("Serviço não está pronto")
+                    return@secondaryButton
+                }
+                uiScope.launch {
+                    withContext(Dispatchers.IO) { runCatching { sync.publishToPeers(item) } }
+                    ui.toast("Reenviado")
+                }
+            }.also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            parent.addView(actions)
+            parent.addView(ui.spacer(6))
+            parent.addView(ui.muted("Excluir um item individual ainda não é suportado; use Limpar histórico."))
+        }
+    }
+
+    // --- notifications ---------------------------------------------------
+
+    private fun renderNotifications() {
+        val ns = lastNotificationState
+        val accessOk = notificationAccessEnabled()
+        contentBox.addView(
+            pageHeader(
+                titleText = "Notificações",
+                subtitleText = when {
+                    !ns.enabled -> "Desligado neste aparelho"
+                    ns.paused -> "Espelhamento pausado"
+                    else -> "${ns.items} itens · histórico ${ns.history}"
+                },
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+
+        if (!accessOk) {
+            val warn = ui.surfaceCard(14)
+            warn.addView(ui.row().apply {
+                addView(ui.icon(R.drawable.ic_alert, 18, ui.color(R.color.danger)))
+                addView(ui.spacer(0, 10))
+                addView(ui.body("Acesso a notificações desligado").also {
+                    it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                })
+            })
+            warn.addView(ui.spacer(6))
+            warn.addView(ui.muted("Sem essa permissão o celular não envia WhatsApp/e-mail para o PC."))
+            warn.addView(ui.spacer(10))
+            warn.addView(ui.primaryButton("Abrir configuração") {
+                startActivity(
+                    android.content.Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                )
+            }.fillWidth())
+            contentBox.addView(warn)
+            contentBox.addView(ui.spacer(12))
+        }
+
+        val control = ui.surfaceCard(16)
+        val toggleRow = ui.row()
+        val texts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(ui.body(if (ns.paused) "Espelhamento pausado" else "Espelhando para o PC").also {
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        texts.addView(ui.spacer(2))
+        texts.addView(ui.subtitle("Somente envio: o que aparece aqui vai para o PC"))
+        toggleRow.addView(texts)
+        toggleRow.addView(android.widget.Switch(this).apply {
+            isChecked = !ns.paused
+            isEnabled = ns.enabled
+            setOnCheckedChangeListener { _, checked ->
+                val server = SyncApp.serverOrNull() ?: return@setOnCheckedChangeListener
+                uiScope.launch {
+                    withContext(Dispatchers.IO) { runCatching { server.notifications()?.setPaused(!checked) } }
+                    refreshAsync()
+                }
+            }
+        })
+        control.addView(toggleRow)
+        control.addView(ui.spacer(10))
+        control.addView(ui.secondaryButton("Limpar histórico", iconRes = R.drawable.ic_trash) {
+            ui.confirm(
+                "Limpar histórico de notificações",
+                "Os itens espelhados serão removidos deste aparelho.",
+                "Limpar",
+                destructive = true
+            ) {
+                val server = SyncApp.serverOrNull() ?: return@confirm
+                uiScope.launch {
+                    withContext(Dispatchers.IO) { runCatching { server.notifications()?.clear() } }
+                    ui.toast("Histórico limpo")
+                    refreshAsync()
+                }
+            }
+        })
+        contentBox.addView(control)
+
+        contentBox.addView(ui.spacer(16))
+        contentBox.addView(sectionLabel("Histórico", topDp = 0))
+        if (lastNotificationItems.isEmpty()) {
+            contentBox.addView(emptyCard(
+                R.drawable.ic_bell,
+                "Nada por aqui",
+                "Espere um popup no celular para ver o espelhamento."
+            ))
+            return
+        }
+        val card = ui.surfaceCard(0)
+        lastNotificationItems.asReversed().take(100).forEachIndexed { index, item ->
+            if (index > 0) card.addView(ui.divider(0))
+            val row = ui.row().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12)) }
+            row.addView(ui.avatar(R.drawable.ic_bell, 38))
+            row.addView(ui.spacer(0, 12))
+            val texts = ui.column().apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            texts.addView(ui.body(item.title.ifBlank { item.appName }.ifBlank { "(sem título)" }).also {
+                it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                it.maxLines = 1
+                it.ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            if (item.body.isNotBlank()) {
+                texts.addView(ui.subtitle(item.body).also {
+                    it.maxLines = 2
+                    it.ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+            }
+            texts.addView(ui.subtitle(
+                "${item.appName.ifBlank { item.appId }} · ${fmt(item.createdAt)}"
+            ))
+            row.addView(texts)
+            card.addView(row)
+        }
+        contentBox.addView(card)
+    }
+
+    private fun notificationAccessEnabled(): Boolean {
+        val flat = android.provider.Settings.Secure.getString(
+            contentResolver,
+            "enabled_notification_listeners"
+        ).orEmpty()
+        return flat.split(':').any { it.contains(packageName) }
+    }
+
+    // --- apps ------------------------------------------------------------
+
+    private fun renderApps() {
+        contentBox.addView(
+            pageHeader(
+                titleText = "Apps",
+                subtitleText = "Apps e streams que usam este daemon",
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+        val chips = ui.row()
+        chips.addView(ui.chip("Conectados", appsTab == AppsTab.Connected) {
+            appsTab = AppsTab.Connected
+            render(resetScroll = true)
+        })
+        chips.addView(ui.spacer(0, 8))
+        chips.addView(ui.chip("Streams", appsTab == AppsTab.Streams) {
+            appsTab = AppsTab.Streams
+            render(resetScroll = true)
+        })
+        contentBox.addView(chips)
+        contentBox.addView(ui.spacer(14))
+        when (appsTab) {
+            AppsTab.Connected -> renderAppsConnected()
+            AppsTab.Streams -> renderStreams()
+        }
+    }
+
+    private fun renderAppsConnected() {
+        val apps = lastStatus?.apps.orEmpty()
+        contentBox.addView(sectionLabel("Apps conectados", topDp = 0))
+        if (apps.isEmpty() && lastInstances.isEmpty()) {
+            contentBox.addView(emptyCard(
+                R.drawable.ic_apps,
+                "Nenhum app sincronizou ainda",
+                "Abra o Jotter ou a Agenda para registrar os primeiros dados."
+            ))
+            return
+        }
+        if (apps.isNotEmpty()) {
+            val card = ui.surfaceCard(0)
+            apps.forEachIndexed { index, app ->
+                if (index > 0) card.addView(ui.divider(0))
+                val row = ui.row().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12)) }
+                row.addView(ui.avatar(R.drawable.ic_apps, 36))
+                row.addView(ui.spacer(0, 12))
+                val texts = ui.column().apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                texts.addView(ui.body("${app.deviceName.ifBlank { app.deviceId }} · ${app.stream}").also {
+                    it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                })
+                texts.addView(ui.subtitle("${app.lastPushed}↑ ${app.lastPulled}↓ · ${fmt(app.lastSyncAt)}"))
+                row.addView(texts)
+                card.addView(row)
+            }
+            contentBox.addView(card)
+        }
+        if (lastInstances.isNotEmpty()) {
+            contentBox.addView(sectionLabel("Instâncias registradas"))
+            val card = ui.surfaceCard(0)
+            lastInstances.forEachIndexed { index, inst ->
+                if (index > 0) card.addView(ui.divider(0))
+                val row = ui.row().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12)) }
+                row.addView(ui.avatar(R.drawable.ic_server, 36))
+                row.addView(ui.spacer(0, 12))
+                val texts = ui.column().apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                texts.addView(ui.body(inst.name.ifBlank { inst.instanceId }).also {
+                    it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                })
+                texts.addView(ui.subtitle(
+                    "markers: ${inst.markers.joinToString().ifBlank { "—" }} · ${inst.deviceId.take(8)}"
+                ))
+                row.addView(texts)
+                card.addView(row)
+            }
+            contentBox.addView(card)
+        }
+    }
+
+    private fun renderStreams() {
+        val streams = lastStatus?.streams.orEmpty()
+        contentBox.addView(sectionLabel("Streams", topDp = 0))
+        if (streams.isEmpty()) {
+            contentBox.addView(emptyCard(R.drawable.ic_sync, "Sem streams ainda", "Os streams aparecem após a primeira sincronização."))
+        } else {
+            val card = ui.surfaceCard(0)
+            streams.forEachIndexed { index, stream ->
+                if (index > 0) card.addView(ui.divider(0))
+                val via = when {
+                    stream.lastVia.isBlank() -> "—"
+                    stream.lastTarget.isBlank() -> stream.lastVia
+                    else -> "${stream.lastVia} → ${stream.lastTarget}"
+                }
+                val row = ui.row().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12)) }
+                row.addView(ui.avatar(R.drawable.ic_sync, 36))
+                row.addView(ui.spacer(0, 12))
+                val texts = ui.column().apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                texts.addView(ui.body(stream.id).also {
+                    it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                })
+                texts.addView(ui.subtitle(
+                    "${if (stream.lastSyncAt > 0) fmt(stream.lastSyncAt) else "ainda não"} · $via"
+                ))
+                if (!stream.lastOk && stream.lastError.isNotBlank()) {
+                    texts.addView(ui.subtitle(stream.lastError).also {
+                        it.setTextColor(ui.toneColor(Tone.Error))
+                        it.maxLines = 2
+                        it.ellipsize = TextUtils.TruncateAt.END
+                    })
+                }
+                row.addView(texts)
+                row.addView(ui.pill(if (stream.lastOk) "ok" else "erro", if (stream.lastOk) Tone.Ok else Tone.Error))
+                card.addView(row)
+            }
+            contentBox.addView(card)
+        }
+        lastStatus?.replicas?.let { r ->
+            contentBox.addView(ui.spacer(10))
+            contentBox.addView(ui.muted("Réplicas · notes ${r.notes} · events ${r.events} · timers ${r.timers}"))
+        }
+    }
+
+    // --- settings --------------------------------------------------------
+
+    private fun renderSettings() {
+        contentBox.addView(pageHeader("Ajustes", "Conectividade, comportamento e diagnóstico"))
+        contentBox.addView(sectionLabel("Conectividade", topDp = 4))
+        contentBox.addView(settingsGroup {
+            addRow(ui.settingRow(R.drawable.ic_lan, "Transportes", "LAN, rede privada e hub") {
+                go(Route.Transports)
+            })
+            addRow(ui.settingRow(R.drawable.ic_lock, "Rede privada", "Conexão automática hospedada pelo PC") {
+                go(Route.PrivateNetwork)
+            })
+            addRow(ui.settingRow(R.drawable.ic_gauge, "Uso de dados móveis", "Defina quando o hub pode usar o celular") {
+                go(Route.Transports)
+            })
+        })
+
+        contentBox.addView(sectionLabel("Aplicativo"))
+        contentBox.addView(settingsGroup {
+            addRow(ui.settingRow(R.drawable.ic_clipboard, "Clipboard", "Histórico, limites e sincronização") {
+                open(Destination.Clipboard)
+            })
+            addRow(ui.settingRow(R.drawable.ic_bell, "Notificações", "Espelhamento de notificações") {
+                open(Destination.Notifications)
+            })
+            addRow(ui.settingRow(R.drawable.ic_shield, "Manter vivo", "Permissões para rodar em segundo plano") {
+                go(Route.KeepAlive)
+            })
+            addRow(ui.settingRow(R.drawable.ic_eye, "Aparência", "Tema escuro fixo nesta versão") {
+                ui.dialog("Aparência") { _, parent ->
+                    parent.addView(ui.muted(
+                        "O aplicativo usa o tema escuro do Atena Sync. " +
+                            "A escolha entre claro e escuro está disponível no aplicativo do desktop."
+                    ))
+                }
+            })
+        })
+
+        contentBox.addView(sectionLabel("Sistema"))
+        contentBox.addView(settingsGroup {
+            addRow(ui.settingRow(R.drawable.ic_server, "Serviço local", "Daemon, portas e vínculos") {
+                go(Route.Diagnostics)
+            })
+            addRow(ui.settingRow(R.drawable.ic_gauge, "Diagnóstico", "Transportes ativos e erros recentes") {
+                go(Route.Diagnostics)
+            })
+            addRow(ui.settingRow(R.drawable.ic_info, "Sobre o Atena Sync", "Versão e identificador do aparelho") {
+                go(Route.About)
+            })
+        })
+
+        contentBox.addView(ui.spacer(16))
+        contentBox.addView(ui.muted("Atena Sync · v${BuildInfo.VERSION}").also { it.gravity = Gravity.CENTER })
+    }
+
+    private fun settingsGroup(build: LinearLayout.() -> Unit): View {
+        val card = ui.surfaceCard(0)
+        card.build()
+        return card
+    }
+
+    private fun LinearLayout.addRow(row: View) {
+        if (childCount > 0) addView(ui.divider(0))
+        addView(row)
+    }
+
+    private fun renderTransports() {
+        val status = lastStatus
+        contentBox.addView(
+            pageHeader(
+                titleText = "Transportes",
+                subtitleText = "Rede atual: ${humanNetwork(status?.network.orEmpty())}",
+                back = true,
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+        contentBox.addView(ui.muted(
+            "Habilitado não significa conectado. A prioridade e a escolha automática continuam " +
+                "com o daemon; aqui você só liga e desliga cada caminho."
+        ))
+        contentBox.addView(ui.spacer(12))
+
+        val transports = status?.transports.orEmpty()
+        if (transports.isEmpty()) {
+            contentBox.addView(emptyCard(R.drawable.ic_lan, "Carregando transportes", "Aguardando o daemon responder."))
+        } else {
+            val card = ui.surfaceCard(0)
+            transports.forEachIndexed { index, transport ->
+                if (index > 0) card.addView(ui.divider(0))
+                card.addView(transportRow(transport))
+            }
+            contentBox.addView(card)
+        }
+
+        contentBox.addView(sectionLabel("Hub (fallback pela internet)"))
+        val hubCard = ui.surfaceCard(16)
+        hubCard.addView(ui.muted(
+            "O hub só é usado quando a rede local não alcança o outro dispositivo. " +
+                "Os dois lados precisam do mesmo token."
+        ))
+        hubCard.addView(ui.spacer(10))
+        val urlField = ui.inputField(
+            "URL do hub",
+            hubUrlDraft,
+            InputType.TYPE_TEXT_VARIATION_URI
+        ) { hubUrlDraft = it }
+        val tokenField = ui.inputField(
+            "Token do hub",
+            hubTokenDraft,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        ) { hubTokenDraft = it }
+        hubCard.addView(urlField)
+        hubCard.addView(ui.spacer(8))
+        hubCard.addView(tokenField)
+        hubCard.addView(ui.spacer(10))
+        hubCard.addView(ui.primaryButton("Salvar hub") {
+            val db = SyncApp.serverOrNull()?.database() ?: run {
+                ui.toast("Serviço não está pronto")
+                return@primaryButton
+            }
+            uiScope.launch {
+                withContext(Dispatchers.IO) {
+                    db.setHub(
+                        hubUrlDraft.trim().ifBlank { null },
+                        hubTokenDraft.trim().ifBlank { null }
+                    )
+                    SyncApp.serverOrNull()?.orchestrator()?.refreshHubLink()
+                }
+                ui.toast("Hub salvo")
+                refreshAsync()
+            }
+        }.fillWidth())
+        contentBox.addView(hubCard)
+    }
+
+    private fun transportRow(transport: TransportDto): View {
+        val links = linksForTransport(transport.id)
+        val connected = links.any { it.available }
+        val row = ui.row().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(12), ui.dp(12)) }
+        row.addView(ui.avatar(transportIcon(transport.id), 38))
+        row.addView(ui.spacer(0, 12))
+        val texts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val titleRow = ui.row()
+        titleRow.addView(ui.body(humanTransport(transport.id)).also {
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        titleRow.addView(ui.spacer(0, 8))
+        val (pillText, pillTone) = when {
+            !transport.implemented -> "Indisponível" to Tone.Neutral
+            !transport.enabled -> "Desabilitado" to Tone.Neutral
+            connected -> "Conectado" to Tone.Ok
+            transport.available -> "Disponível" to Tone.Accent
+            transport.reason == "ap_down" -> "Rede privada desligada" to Tone.Warning
+            transport.reason == "no_peers" -> "Aguardando dispositivo" to Tone.Warning
+            transport.reason == "hub_not_configured" -> "Hub não configurado" to Tone.Warning
+            else -> "Indisponível" to Tone.Warning
+        }
+        titleRow.addView(ui.pill(pillText, pillTone))
+        texts.addView(titleRow)
+        texts.addView(ui.spacer(3))
+        texts.addView(ui.subtitle(transportDescription(transport)))
+        row.addView(texts)
+        row.addView(android.widget.Switch(this).apply {
+            isChecked = transport.enabled
+            isEnabled = transport.implemented
+            setOnCheckedChangeListener { _, checked -> setTransport(transport.id, checked) }
+        })
+        return row
+    }
+
+    private fun renderPrivateNetwork() {
+        val pair = lastPair
+        val apLinks = lastStatus?.links.orEmpty().filter { it.kind == "ap" }
+        val active = apLinks.any { it.available }
+        contentBox.addView(
+            pageHeader(
+                titleText = "Rede privada",
+                subtitleText = "Conexão automática entre os dispositivos vinculados",
+                back = true,
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+        val card = ui.surfaceCard(16)
+        val head = ui.row()
+        head.addView(ui.avatar(R.drawable.ic_lock, 44, if (active) ui.color(R.color.ok) else ui.color(R.color.text_muted)))
+        head.addView(ui.spacer(0, 12))
+        val texts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(ui.body(if (active) "Rede privada ativa" else "Rede privada disponível").also {
+            it.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        texts.addView(ui.spacer(4))
+        texts.addView(ui.pill(if (active) "Conectado" else "Parada", if (active) Tone.Ok else Tone.Neutral))
+        head.addView(texts)
+        card.addView(head)
+        card.addView(ui.spacer(10))
+        card.addView(ui.muted(
+            "Somente o PC hospeda esta rede. O celular entra nela automaticamente, com as " +
+                "credenciais derivadas do pareamento — a rede tem autenticação, você só não digita a senha."
+        ))
+        card.addView(ui.spacer(8))
+        card.addView(ui.divider(0))
+        card.addView(ui.spacer(6))
+        card.addView(ui.kvRow("Hospedada por", apLinks.firstOrNull()?.let { peerById(it.peerDeviceId.orEmpty())?.deviceName } ?: "PC vinculado"))
+        card.addView(ui.kvRow("Dispositivos conectados", "${apLinks.mapNotNull { it.peerDeviceId }.distinct().size}"))
+        card.addView(ui.kvRow("Disponibilidade", if (apLinks.isNotEmpty()) "Disponível" else "Aguardando o PC"))
+        card.addView(ui.spacer(12))
+        val actions = ui.row().apply { weightSum = 2f }
+        actions.addView(ui.primaryButton("Conectar", iconRes = R.drawable.ic_link) { joinPrivateAp() }
+            .also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        actions.addView(ui.spacer(0, 8))
+        actions.addView(ui.secondaryButton("Esquecer", iconRes = R.drawable.ic_close) { forgetPrivateAp() }
+            .also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        card.addView(actions)
+        contentBox.addView(card)
+
+        val targets = pair?.pairedDevices.orEmpty()
+        if (targets.isNotEmpty()) {
+            contentBox.addView(ui.spacer(10))
+            contentBox.addView(ui.muted(
+                "Pares disponíveis: " + targets.joinToString {
+                    it.deviceName.ifBlank { it.deviceId.take(8) }
+                }
+            ))
+        }
+
+        contentBox.addView(ui.spacer(16))
+        val advanced = ui.surfaceCard(0)
+        val advancedHeader = ui.row().apply {
+            setPadding(ui.dp(14), ui.dp(14), ui.dp(14), ui.dp(14))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                apAdvancedOpen = !apAdvancedOpen
+                render(resetScroll = false)
+            }
+        }
+        advancedHeader.addView(ui.body("Configuração avançada").also {
+            it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        advancedHeader.addView(ui.icon(
+            if (apAdvancedOpen) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
+            16,
+            ui.color(R.color.text_muted)
+        ))
+        advanced.addView(advancedHeader)
+        if (apAdvancedOpen) {
+            advanced.addView(ui.divider(0))
+            val bodyBox = ui.column().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(14)) }
+            bodyBox.addView(ui.muted(
+                "No PC, hospedar a rede exige root e o comando abaixo apontando para o id deste celular:"
+            ))
+            bodyBox.addView(ui.spacer(8))
+            bodyBox.addView(ui.mono("atena-sync ap up --peer <id-deste-celular>", 12f))
+            bodyBox.addView(ui.spacer(10))
+            bodyBox.addView(ui.secondaryButton("Copiar comando", iconRes = R.drawable.ic_copy) {
+                ui.copyToClipboard("Atena private AP", "atena-sync ap up --peer ${lastPair?.localDeviceId.orEmpty()}")
+            })
+            advanced.addView(bodyBox)
+        }
+        contentBox.addView(advanced)
+    }
+
+    private fun renderDiagnostics() {
+        val status = lastStatus
+        contentBox.addView(
+            pageHeader(
+                titleText = "Serviço local",
+                subtitleText = "Diagnóstico da interface e do daemon",
+                back = true,
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") { refreshAsync() })
+                }
+            )
+        )
+        val envCard = ui.surfaceCard(16)
+        envCard.addView(cardHeader("Daemon"))
+        envCard.addView(ui.spacer(8))
+        envCard.addView(ui.kvRow("Estado", if (status != null && serviceError == null) "Ativo" else "Indisponível"))
+        envCard.addView(ui.kvRow("Interface ↔ daemon", if (status != null) "Respondendo" else "Sem resposta"))
+        envCard.addView(ui.kvRow("Versão do app", BuildInfo.VERSION))
+        envCard.addView(ui.kvRow("Versão do daemon", status?.version ?: "—"))
+        envCard.addView(ui.kvRow("Identificador", status?.deviceId?.ifBlank { "—" } ?: "—", mono = true))
+        envCard.addView(ui.kvRow("Loopback", "${status?.loopbackPort ?: 0}", mono = true))
+        envCard.addView(ui.kvRow("LAN", "${status?.lanPort ?: 0}", mono = true))
+        contentBox.addView(envCard)
+
+        contentBox.addView(ui.spacer(12))
+        val networkCard = ui.surfaceCard(16)
+        networkCard.addView(cardHeader("Rede e transportes"))
+        networkCard.addView(ui.spacer(8))
+        networkCard.addView(ui.kvRow("Rede atual", humanNetwork(status?.network.orEmpty())))
+        networkCard.addView(ui.kvRow("Rota preferida", status?.preferredLink?.let { humanLaneName(it) } ?: "—"))
+        val available = status?.transports.orEmpty().filter { it.available }
+        networkCard.addView(ui.kvRow(
+            "Disponíveis",
+            available.joinToString { humanTransport(it.id) }.ifBlank { "—" }
+        ))
+        networkCard.addView(ui.kvRow(
+            "Habilitados",
+            status?.transports.orEmpty().filter { it.enabled }.joinToString { humanTransport(it.id) }
+                .ifBlank { "—" }
+        ))
+        networkCard.addView(ui.kvRow("Hub", if (status?.hubConfigured == true) "Configurado" else "Não configurado"))
+        contentBox.addView(networkCard)
+
+        contentBox.addView(ui.spacer(12))
+        val linksCard = ui.surfaceCard(16)
+        linksCard.addView(cardHeader("Vínculos", "${lastPair?.pairedDeviceIds?.size ?: 0} dispositivo(s)"))
+        linksCard.addView(ui.spacer(8))
+        val paired = lastPair?.pairedDevices.orEmpty()
+        if (paired.isEmpty()) {
+            linksCard.addView(ui.muted("Nenhum dispositivo vinculado."))
+        } else {
+            paired.forEach { peer ->
+                linksCard.addView(ui.kvRow(
+                    peer.deviceName.ifBlank { peer.deviceId.take(8) },
+                    linkFor(peer.deviceId)?.let { humanLane(it) } ?: "offline"
+                ))
+            }
+        }
+        contentBox.addView(linksCard)
+
+        contentBox.addView(ui.spacer(12))
+        val errorsCard = ui.surfaceCard(16)
+        errorsCard.addView(cardHeader("Erros recentes"))
+        errorsCard.addView(ui.spacer(8))
+        errorsCard.addView(
+            if (serviceError == null) {
+                ui.muted("Nenhum erro reportado desde que a interface abriu.")
+            } else {
+                ui.body(serviceError.orEmpty(), ui.color(R.color.danger))
+            }
+        )
+        errorsCard.addView(ui.spacer(6))
+        errorsCard.addView(ui.muted(
+            "O daemon não expõe o log pela API. Para ver logs completos use o serviço do sistema."
+        ))
+        contentBox.addView(errorsCard)
+
+        contentBox.addView(ui.spacer(14))
+        contentBox.addView(ui.primaryButton("Copiar diagnóstico", iconRes = R.drawable.ic_copy) {
+            ui.copyToClipboard("Atena diagnostics", buildDiagnostics())
+        }.fillWidth())
+        contentBox.addView(ui.spacer(8))
+        contentBox.addView(ui.muted(
+            "O texto copiado não inclui tokens, senhas nem o conteúdo do clipboard."
+        ))
+    }
+
+    private fun buildDiagnostics(): String = buildString {
+        val status = lastStatus
+        appendLine("Atena Sync — diagnóstico")
+        appendLine("app=${BuildInfo.VERSION}")
+        appendLine("daemon=${status?.version ?: "sem resposta"}")
+        appendLine("daemonOnline=${status != null && serviceError == null}")
+        appendLine("device=${status?.deviceName.orEmpty()} (${status?.deviceId.orEmpty()})")
+        appendLine("network=${humanNetwork(status?.network.orEmpty())}")
+        appendLine("preferredLink=${status?.preferredLink.orEmpty()}")
+        appendLine("hubConfigured=${status?.hubConfigured == true}")
+        appendLine("paired=${lastPair?.pairedDeviceIds?.size ?: 0}")
+        appendLine("links=" + status?.links.orEmpty().joinToString { "${it.kind}:${it.available}" })
+        appendLine("transports=" + status?.transports.orEmpty().joinToString {
+            "${it.id}:enabled=${it.enabled},available=${it.available}"
+        })
+        appendLine("clipboardItems=${lastClipboardState.items}")
+        appendLine("notificationItems=${lastNotificationState.items}")
+        append("recentError=" + (serviceError ?: "nenhum"))
+    }
+
+    private fun renderAbout() {
+        contentBox.addView(pageHeader("Sobre", "Informações do aplicativo", back = true))
+        val card = ui.surfaceCard(16)
+        card.addView(ui.row().apply {
+            addView(ui.avatar(R.drawable.ic_sync, 48))
+            addView(ui.spacer(0, 12))
+            val texts = ui.column()
+            texts.addView(ui.body("Atena Sync").also {
+                it.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+            texts.addView(ui.subtitle("Sincronização local entre seus dispositivos"))
+            addView(texts)
+        })
+        card.addView(ui.spacer(12))
+        card.addView(ui.divider(0))
+        card.addView(ui.spacer(6))
+        card.addView(ui.kvRow("Versão", BuildInfo.VERSION))
+        card.addView(ui.kvRow("Pacote", packageName))
+        card.addView(ui.kvRow("Dispositivo", lastStatus?.deviceId?.ifBlank { "—" } ?: "—", mono = true))
+        contentBox.addView(card)
+        contentBox.addView(ui.spacer(14))
+        contentBox.addView(ui.note(
+            "A interface e o daemon são processos separados: fechar esta tela não para a sincronização.",
+            Tone.Neutral
+        ))
+    }
+
+    private fun renderKeepAlive() {
+        contentBox.addView(
+            pageHeader(
+                titleText = "Manter vivo",
+                subtitleText = "Permissões para o Sync rodar em segundo plano",
+                back = true,
+                actions = {
+                    addView(ui.iconButton(R.drawable.ic_refresh, "Atualizar") {
+                        render(resetScroll = false)
+                        ui.toast("Status atualizado")
+                    })
+                }
+            )
+        )
+        contentBox.addView(ui.muted(
+            "Sem root e sem reset. Cada item explica o porquê; o botão abre a tela certa. " +
+                "Use atualizar depois de mudar uma chave."
+        ))
+        contentBox.addView(ui.spacer(12))
+        val steps = SurvivalGuide.steps(this)
+        val card = ui.surfaceCard(0)
+        steps.forEachIndexed { index, step ->
+            if (index > 0) card.addView(ui.divider(0))
+            val tone = when {
+                step.ok -> Tone.Ok
+                step.unknown -> Tone.Neutral
+                else -> Tone.Warning
+            }
+            val block = ui.column().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12)) }
+            val titleRow = ui.row()
+            titleRow.addView(ui.body(step.title).also {
+                it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+            titleRow.addView(ui.pill(
+                when {
+                    step.ok -> "OK"
+                    step.unknown -> "Manual"
+                    else -> "Pendente"
+                },
+                tone
+            ))
+            block.addView(titleRow)
+            block.addView(ui.spacer(4))
+            block.addView(ui.muted("Por quê: ${step.why}"))
+            block.addView(ui.spacer(2))
+            block.addView(ui.muted("O que fazer: ${step.how}"))
+            if (!step.ok) {
+                block.addView(ui.spacer(8))
+                block.addView(ui.secondaryButton(
+                    when (step.id) {
+                        "notifications" -> "Abrir notificações"
+                        "battery" -> "Abrir bateria"
+                        "autostart" -> "Abrir ficha do app"
+                        "listener" -> "Abrir acesso a notificações"
+                        "recents" -> "Abrir info do app"
+                        else -> "Abrir"
+                    }
+                ) {
+                    if (!SurvivalGuide.open(this@MainActivity, step.id)) {
+                        ui.toast("Não achei essa tela neste aparelho")
+                    }
+                })
+            }
+            card.addView(block)
+        }
+        contentBox.addView(card)
+        contentBox.addView(ui.spacer(12))
+        contentBox.addView(ui.muted(
+            "Dica Oppo: em Bateria do app escolha Sem restrições; em Inicialização automática " +
+                "permita o Atena Sync; nos recentes use o cadeado no cartão do app."
+        ))
+    }
+
+    // --- pairing ---------------------------------------------------------
+
+    private fun openPairingDialog() {
+        val dialog = ui.dialog("Vincular dispositivo") { dialog, parent ->
+            parent.addView(ui.muted(
+                "Escolha um dispositivo visível na rede ou use o token compartilhado dos dois lados."
+            ))
+            parent.addView(ui.spacer(14))
+            parent.addView(ui.sectionTitle("Descoberta automática"))
+            parent.addView(ui.spacer(6))
+            val nearby = lastPair?.nearby.orEmpty().filter { !it.paired }
+            if (nearby.isEmpty()) {
+                parent.addView(ui.muted(
+                    "Nenhum dispositivo visível agora. PC e celular precisam estar na mesma rede."
+                ))
+            } else {
+                nearby.take(6).forEach { peer ->
+                    val row = ui.row().apply { setPadding(0, ui.dp(8), 0, ui.dp(8)) }
+                    row.addView(ui.avatar(deviceIcon(peer), 34))
+                    row.addView(ui.spacer(0, 10))
+                    val texts = ui.column().apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    texts.addView(ui.body(peer.deviceName.ifBlank { peer.deviceId.take(8) }).also {
+                        it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    })
+                    texts.addView(ui.subtitle("${peer.host}:${peer.port}"))
+                    row.addView(texts)
+                    row.addView(ui.secondaryButton("Vincular") {
+                        runPairAction("request", peer.deviceId)
+                        dialog.dismiss()
+                    })
+                    parent.addView(row)
+                }
+            }
+
+            parent.addView(ui.spacer(14))
+            parent.addView(ui.sectionTitle("Token deste dispositivo"))
+            parent.addView(ui.spacer(6))
+            val token = SyncApp.serverOrNull()?.token.orEmpty().ifBlank { "—" }
+            parent.addView(ui.mono(if (tokenRevealed) token else maskToken(token), 12f))
+            parent.addView(ui.spacer(8))
+            val tokenActions = ui.row()
+            tokenActions.addView(ui.secondaryButton(if (tokenRevealed) "Ocultar" else "Revelar", iconRes =
+                if (tokenRevealed) R.drawable.ic_eye_off else R.drawable.ic_eye) {
+                tokenRevealed = !tokenRevealed
+                dialog.dismiss()
+                openPairingDialog()
+            })
+            tokenActions.addView(ui.spacer(0, 8))
+            tokenActions.addView(ui.secondaryButton("Copiar token", iconRes = R.drawable.ic_copy) {
+                ui.copyToClipboard("Atena token", token)
+            })
+            parent.addView(tokenActions)
+
+            parent.addView(ui.spacer(16))
+            parent.addView(ui.sectionTitle("Usar token de outro dispositivo"))
+            parent.addView(ui.spacer(6))
+            val field = ui.inputField("Token do outro dispositivo", manualTokenDraft) {
+                manualTokenDraft = it
+            }
+            parent.addView(field)
+            parent.addView(ui.spacer(10))
+            parent.addView(ui.primaryButton("Aplicar token") {
+                val value = manualTokenDraft.trim()
+                if (value.length < 8) {
+                    ui.toast("Token muito curto")
+                    return@primaryButton
+                }
+                val db = SyncApp.serverOrNull()?.database() ?: run {
+                    ui.toast("Serviço não está pronto")
+                    return@primaryButton
+                }
+                uiScope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        runCatching {
+                            db.setAuthToken(value)
+                            PairingPrefs.saveToken(this@MainActivity, value)
+                            true
+                        }.getOrDefault(false)
+                    }
+                    ui.toast(if (ok) "Token atualizado" else "Falha ao salvar token")
+                    if (ok) dialog.dismiss()
+                    refreshAsync()
+                }
+            }.fillWidth())
+            parent.addView(ui.spacer(6))
+            parent.addView(ui.muted(
+                "O token é compartilhado: use o mesmo valor nos dois dispositivos. " +
+                    "Guardá-lo é o que autoriza o vínculo."
+            ))
+        }
+    }
+
+    private fun maskToken(token: String): String {
+        if (token.length <= 8 || token == "—") return token
+        return "${token.take(4)}••••••${token.takeLast(4)}"
+    }
+
+    // --- daemon snapshot -------------------------------------------------
+
+    private data class Snapshot(
+        val status: StatusResponse?,
+        val pair: PairStatusResponse?,
+        val history: List<SyncHistorySample>,
+        val instances: List<InstanceDto>,
+        val clipboardItems: List<ClipboardItemDto>,
+        val clipboardState: ClipboardStateResponse,
+        val notificationItems: List<NotificationItemDto>,
+        val notificationState: NotificationStateResponse
+    )
+
+    private fun refreshAsync() {
+        if (refreshInFlight) return
+        val server = SyncApp.serverOrNull()
+        if (server == null) {
+            serviceError = "O serviço local ainda não subiu"
+            refreshHeader()
+            return
+        }
+        refreshInFlight = true
+        uiScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runCatching {
+                    val clipboard = server.clipboard()
+                    val notifications = server.notifications()
+                    Snapshot(
+                        status = server.statusSnapshot(),
+                        pair = server.pairing()?.status(),
+                        history = server.orchestrator()?.activity()?.history(200).orEmpty(),
+                        instances = server.instances()?.listLocal().orEmpty(),
+                        clipboardItems = clipboard?.listSince(0L, 200)?.items.orEmpty(),
+                        clipboardState = clipboard?.stats() ?: ClipboardStateResponse(enabled = false),
+                        notificationItems = notifications?.listSince(0L, 200)?.items.orEmpty(),
+                        notificationState = notifications?.stats()
+                            ?: NotificationStateResponse(enabled = false)
+                    )
+                }.getOrNull()
+            }
+            refreshInFlight = false
+            if (snap == null) {
+                serviceError = "O daemon não respondeu à última consulta"
+                refreshHeader()
+                return@launch
+            }
+            serviceError = null
+            lastStatus = snap.status
+            lastPair = snap.pair
+            lastHistory = snap.history
+            lastInstances = snap.instances
+            lastClipboardItems = snap.clipboardItems
+            lastClipboardState = snap.clipboardState
+            lastNotificationItems = snap.notificationItems
+            lastNotificationState = snap.notificationState
+            if (hubUrlDraft.isBlank()) hubUrlDraft = snap.status?.hubUrl.orEmpty()
+            refreshHeader()
+            // Rebuilding while the user types would steal focus and reset the caret.
+            if (!anyInputFocused()) render()
+        }
+    }
+
+    // --- actions ---------------------------------------------------------
+
+    private fun setTransport(id: String, enabled: Boolean) {
+        val server = SyncApp.serverOrNull() ?: return
+        uiScope.launch {
+            withContext(Dispatchers.IO) {
+                val policy = server.connections()?.policy() ?: return@withContext
+                policy.apply(mapOf(id to enabled))
+                server.database()?.let { policy.persist(it) }
+            }
+            ui.toast("Transportes atualizados")
+            refreshAsync()
+        }
+    }
+
+    private fun runPairAction(kind: String, deviceId: String) {
+        val pairing = SyncApp.serverOrNull()?.pairing() ?: run {
+            ui.toast("Serviço não está pronto")
+            return
+        }
+        uiScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                when (kind) {
+                    "request" -> pairing.requestLink(deviceId)
+                    "accept" -> pairing.accept(deviceId)
+                    "reject" -> pairing.reject(deviceId)
+                    else -> PairActionResponse(ok = false, message = "ação desconhecida")
+                }
+            }
+            ui.toast(result.message)
+            refreshAsync()
+        }
+    }
+
     /**
      * Share sheet: `ACTION_SEND` from any app publishes straight to the PC.
      * Text goes inline; images and files are stored as a blob first, so the
@@ -214,7 +2223,7 @@ class MainActivity : Activity() {
     private fun handleShare(intent: android.content.Intent?) {
         if (intent?.action != android.content.Intent.ACTION_SEND) return
         val server = SyncApp.serverOrNull() ?: run {
-            toast("Servidor ainda subindo; tente de novo")
+            ui.toast("Servidor ainda subindo; tente de novo")
             return
         }
         val clipboard = server.clipboard() ?: return
@@ -233,7 +2242,7 @@ class MainActivity : Activity() {
             ?: return
         val bytes = runCatching {
             contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        }.getOrNull() ?: run { toast("Não consegui ler o arquivo"); return }
+        }.getOrNull() ?: run { ui.toast("Não consegui ler o arquivo"); return }
         val name = queryFileName(uri) ?: "atena-share"
 
         if (bytes.size.toLong() > maxBytes) {
@@ -251,7 +2260,7 @@ class MainActivity : Activity() {
         }
         val blobId = server.blobs()?.put(bytes)?.getOrNull()
         if (blobId == null) {
-            toast("Falha ao guardar o arquivo")
+            ui.toast("Falha ao guardar o arquivo")
             return
         }
         publishShared(
@@ -270,9 +2279,9 @@ class MainActivity : Activity() {
         val response = server.clipboard()?.publish(item) ?: return
         if (response.stored) {
             server.clipboardSync()?.publishToPeers(response.item)
-            if (notify) toast("Enviado para o PC")
+            if (notify) ui.toast("Enviado para o PC")
         } else if (notify) {
-            toast("Nada novo para enviar")
+            ui.toast("Nada novo para enviar")
         }
     }
 
@@ -374,7 +2383,7 @@ class MainActivity : Activity() {
 
     /** Toast from a worker thread. */
     private fun toastLater(message: String) {
-        handler.post { toast(message) }
+        handler.post { ui.toast(message) }
     }
 
     private fun queryFileName(uri: android.net.Uri): String? = runCatching {
@@ -415,11 +2424,10 @@ class MainActivity : Activity() {
             ApCredentials(ssid = data.ssid, psk = data.psk)
         )
         if (result.ok) lastApSsid = data.ssid
-        toast(result.message)
-        master = Master.Sync
-        syncTab = SyncTab.Devices
-        rebuildMasterBar()
-        rebuildSubmenu()
+        ui.toast(result.message)
+        destination = Destination.Settings
+        route = Route.PrivateNetwork
+        render(resetScroll = true)
         refreshAsync()
     }
 
@@ -434,9 +2442,7 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode == SurvivalGuide.REQUEST_POST_NOTIFICATIONS) {
-            if (master == Master.Dashboard && dashboardTab == DashboardTab.KeepAlive) {
-                renderContent()
-            }
+            if (route == Route.KeepAlive) render(resetScroll = false)
             return
         }
         if (requestCode == requestNearby &&
@@ -463,11 +2469,9 @@ class MainActivity : Activity() {
         if (openedKeepAliveOnce) return
         if (!SurvivalGuide.needsAttention(this)) return
         openedKeepAliveOnce = true
-        master = Master.Dashboard
-        dashboardTab = DashboardTab.KeepAlive
-        rebuildMasterBar()
-        rebuildSubmenu()
-        renderContent()
+        destination = Destination.Settings
+        route = Route.KeepAlive
+        render(resetScroll = true)
     }
 
     /**
@@ -487,455 +2491,17 @@ class MainActivity : Activity() {
         requestPermissions(arrayOf(permission), requestMedia)
     }
 
-    override fun onResume() {
-        super.onResume()
-        handler.post(refresh)
-        // Granted from Settings while the app was away: the watcher can start now.
-        SyncApp.serverOrNull()?.onPermissionsChanged()
-        // File managers never open a text field, so the IME bridge cannot see a
-        // copied file. Being in the foreground is what allows this read.
-        handler.post { sendLocalClipboard(false) }
-    }
-
-    override fun onPause() {
-        handler.removeCallbacks(refresh)
-        super.onPause()
-    }
-
-    private fun rebuildMasterBar() {
-        masterBar.removeAllViews()
-        Master.entries.forEach { section ->
-            val selected = master == section
-            val label = when (section) {
-                Master.Dashboard -> "Dashboard"
-                Master.Sync -> "Sync"
-                Master.Clipboard -> "Clipboard"
-                Master.Notifications -> "Notificações"
-                Master.Apps -> "Apps"
-            }
-            val cell = TextView(this).apply {
-                text = label
-                gravity = Gravity.CENTER
-                setPadding(dp(8), dp(10), dp(8), dp(10))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                setTextColor(if (selected) color(R.color.on_accent) else color(R.color.text_primary))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(8).toFloat()
-                    setColor(if (selected) color(R.color.accent) else color(R.color.surface))
-                }
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .also { it.marginEnd = dp(6) }
-                setOnClickListener {
-                    master = section
-                    rebuildMasterBar()
-                    rebuildSubmenu()
-                    renderContent()
-                }
-            }
-            masterBar.addView(cell)
-        }
-    }
-
-    private fun rebuildSubmenu() {
-        submenuBar.removeAllViews()
-        val tabs: List<Pair<String, () -> Unit>> = when (master) {
-            Master.Dashboard -> listOf(
-                "Visão geral" to { dashboardTab = DashboardTab.Overview },
-                "Manter vivo" to { dashboardTab = DashboardTab.KeepAlive }
-            )
-            Master.Sync -> listOf(
-                "Dispositivos" to { syncTab = SyncTab.Devices },
-                "Pedidos" to { syncTab = SyncTab.Requests },
-                "Manual" to { syncTab = SyncTab.Manual },
-                "Transportes" to { syncTab = SyncTab.Transports }
-            )
-            Master.Clipboard -> listOf("Histórico" to {})
-            Master.Notifications -> listOf("Histórico" to {})
-            Master.Apps -> listOf(
-                "Conectados" to { appsTab = AppsTab.Connected },
-                "Streams" to { appsTab = AppsTab.Streams }
-            )
-        }
-        val selectedIndex = when (master) {
-            Master.Dashboard -> dashboardTab.ordinal
-            Master.Sync -> syncTab.ordinal
-            Master.Clipboard -> 0
-            Master.Notifications -> 0
-            Master.Apps -> appsTab.ordinal
-        }
-        // 2-column chip grid so every submenu label stays fully visible on phone.
-        val columns = if (tabs.size <= 2) tabs.size.coerceAtLeast(1) else 2
-        var row: LinearLayout? = null
-        tabs.forEachIndexed { index, (label, onSelect) ->
-            if (index % columns == 0) {
-                row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    weightSum = columns.toFloat()
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).also { if (index > 0) it.topMargin = dp(8) }
-                }
-                submenuBar.addView(row)
-            }
-            val selected = index == selectedIndex
-            val chip = TextView(this).apply {
-                text = label
-                gravity = Gravity.CENTER
-                setPadding(dp(8), dp(12), dp(8), dp(12))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                setTextColor(if (selected) color(R.color.on_accent) else color(R.color.text_primary))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(8).toFloat()
-                    setColor(if (selected) color(R.color.accent) else color(R.color.surface))
-                    setStroke(dp(1), color(R.color.outline))
-                }
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .also {
-                        if (index % columns < columns - 1) it.marginEnd = dp(8)
-                    }
-                setOnClickListener {
-                    onSelect()
-                    rebuildSubmenu()
-                    renderContent()
-                }
-            }
-            row!!.addView(chip)
-        }
-    }
-
-    private fun refreshAsync() {
-        if (refreshInFlight) return
-        val server = SyncApp.serverOrNull()
-        if (server == null) {
-            statusText.text = "Serviço iniciando…"
-            (statusDot.background as? GradientDrawable)?.setColor(color(R.color.text_muted))
-            return
-        }
-        refreshInFlight = true
-        uiScope.launch {
-            val snap = withContext(Dispatchers.IO) {
-                runCatching {
-                    val clipboard = server.clipboard()
-                    val notifications = server.notifications()
-                    Snapshot(
-                        status = server.statusSnapshot(),
-                        pair = server.pairing()?.status(),
-                        history = server.orchestrator()?.activity()?.history(200).orEmpty(),
-                        instances = server.instances()?.listLocal().orEmpty(),
-                        clipboardItems = clipboard?.listSince(0L, 200)?.items.orEmpty(),
-                        clipboardState = clipboard?.stats() ?: ClipboardStateResponse(enabled = false),
-                        notificationItems = notifications?.listSince(0L, 200)?.items.orEmpty(),
-                        notificationState = notifications?.stats()
-                            ?: NotificationStateResponse(enabled = false)
-                    )
-                }.getOrNull()
-            }
-            refreshInFlight = false
-            if (snap == null) {
-                statusText.text = "Daemon ocupado…"
-                return@launch
-            }
-            lastStatus = snap.status
-            lastPair = snap.pair
-            lastHistory = snap.history
-            lastInstances = snap.instances
-            lastClipboardItems = snap.clipboardItems
-            lastClipboardState = snap.clipboardState
-            lastNotificationItems = snap.notificationItems
-            lastNotificationState = snap.notificationState
-            if (hubUrlDraft.isBlank()) {
-                hubUrlDraft = snap.status?.hubUrl.orEmpty()
-            }
-            statusText.text = "Daemon online"
-            (statusDot.background as? GradientDrawable)?.setColor(color(R.color.ok))
-            renderContent()
-        }
-    }
-
-    private fun renderContent() {
-        contentBox.removeAllViews()
-        when (master) {
-            Master.Dashboard -> when (dashboardTab) {
-                DashboardTab.Overview -> renderDashboard()
-                DashboardTab.KeepAlive -> renderKeepAlive()
-            }
-            Master.Sync -> when (syncTab) {
-                SyncTab.Devices -> renderDevices()
-                SyncTab.Requests -> renderRequests()
-                SyncTab.Manual -> renderManual()
-                SyncTab.Transports -> renderTransports()
-            }
-            Master.Clipboard -> renderClipboard()
-            Master.Notifications -> renderNotifications()
-            Master.Apps -> when (appsTab) {
-                AppsTab.Connected -> renderAppsConnected()
-                AppsTab.Streams -> renderStreams()
-            }
-        }
-    }
-
-    private fun renderDashboard() {
-        val status = lastStatus
-        contentBox.addView(title("Dashboard"))
-        contentBox.addView(
-            muted(
-                "${status?.deviceName?.ifBlank { "este aparelho" } ?: "…"} · v${status?.version ?: "—"}"
-            )
-        )
-        if (SurvivalGuide.needsAttention(this)) {
-            contentBox.addView(spacer(12))
-            val warn = cardColumn()
-            val body = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-            }
-            body.addView(
-                TextView(this).apply {
-                    text = "O Sync pode morrer em segundo plano"
-                    setTextColor(color(R.color.danger))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    typeface = Typeface.DEFAULT_BOLD
-                }
-            )
-            body.addView(
-                muted(
-                    "No Oppo/ColorOS falta liberar notificações, bateria e " +
-                        "inicialização automática. Sem isso o clipboard e a Agenda param."
-                )
-            )
-            body.addView(spacer(8))
-            body.addView(
-                primaryButton("Abrir guia Manter vivo") {
-                    dashboardTab = DashboardTab.KeepAlive
-                    rebuildSubmenu()
-                    renderContent()
-                }
-            )
-            warn.addView(body)
-            contentBox.addView(warn)
-        }
-        contentBox.addView(spacer(12))
-        val chips = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            weightSum = 4f
-        }
-        chips.addView(statChip("Peers", "${status?.peers?.size ?: 0}", 1f))
-        chips.addView(statChip("Hub", if (status?.hubConfigured == true) "ativo" else "off", 1f))
-        chips.addView(statChip("Canal", status?.preferredLink ?: "—", 1f))
-        chips.addView(statChip("Rede", humanNetwork(status?.network.orEmpty()), 1f))
-        contentBox.addView(chips)
-        contentBox.addView(spacer(16))
-        contentBox.addView(section("Sincronizações"))
-        contentBox.addView(muted("Atividade por stream desde o início do daemon"))
-        contentBox.addView(spacer(8))
-        contentBox.addView(
-            HistoryChartView(this, lastHistory).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(180)
-                )
-                background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_card)
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-            }
-        )
-        contentBox.addView(spacer(8))
-        contentBox.addView(muted("jotter · agenda · agenda-timers"))
-    }
-
-    /**
-     * Explains each OEM/AOSP switch in plain Portuguese, then opens the
-     * matching Settings screen. States refresh when the user comes back
-     * or taps Atualizar on the checklist card.
-     */
-    private fun renderKeepAlive() {
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-        header.addView(
-            title("Manter vivo").also {
-                it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-        )
-        header.addView(
-            primaryButton("Atualizar") {
-                renderContent()
-                toast("Status atualizado")
-            }
-        )
-        contentBox.addView(header)
-        contentBox.addView(
-            muted(
-                "Sem root e sem reset. Cada item explica o porquê; o botão abre " +
-                    "a tela certa. Use Atualizar depois de mudar uma chave."
-            )
-        )
-        contentBox.addView(spacer(12))
-        val steps = SurvivalGuide.steps(this)
-        val card = cardColumn()
-        steps.forEachIndexed { index, step ->
-            if (index > 0) card.addView(thinDivider())
-            val block = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-            }
-            val statusLabel = when {
-                step.ok -> "OK"
-                step.unknown -> "Manual"
-                else -> "Pendente"
-            }
-            val statusColor = when {
-                step.ok -> R.color.ok
-                step.unknown -> R.color.text_muted
-                else -> R.color.danger
-            }
-            block.addView(
-                TextView(this).apply {
-                    text = "${step.title} · $statusLabel"
-                    setTextColor(color(statusColor))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    typeface = Typeface.DEFAULT_BOLD
-                }
-            )
-            block.addView(spacer(4))
-            block.addView(
-                TextView(this).apply {
-                    text = "Por quê: ${step.why}"
-                    setTextColor(color(R.color.text_primary))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                }
-            )
-            block.addView(spacer(4))
-            block.addView(muted("O que fazer: ${step.how}"))
-            if (!step.ok) {
-                block.addView(spacer(10))
-                block.addView(
-                    primaryButton(
-                        when (step.id) {
-                            "notifications" -> "Pedir / abrir notificações"
-                            "battery" -> "Abrir bateria"
-                            "autostart" -> "Abrir ficha do app"
-                            "listener" -> "Abrir acesso a notificações"
-                            "recents" -> "Abrir info do app"
-                            else -> "Abrir"
-                        }
-                    ) {
-                        if (!SurvivalGuide.open(this@MainActivity, step.id)) {
-                            toast("Não achei essa tela neste aparelho")
-                        }
-                    }
-                )
-            }
-            card.addView(block)
-        }
-        contentBox.addView(card)
-        contentBox.addView(spacer(12))
-        contentBox.addView(
-            muted(
-                "Dica Oppo: em Bateria do app escolha Sem restrições; em " +
-                    "Inicialização automática permita o Atena Sync; nos recentes " +
-                    "use o cadeado no cartão do app."
-            )
-        )
-    }
-
-    private fun renderDevices() {
-        contentBox.addView(title("Dispositivos linkados"))
-        val pair = lastPair
-        val card = cardColumn()
-        if (pair == null || pair.pairedDevices.isEmpty()) {
-            card.addView(emptyHint("Nenhum dispositivo linkado ainda."))
-        } else {
-            pair.pairedDevices.forEachIndexed { i, peer ->
-                if (i > 0) card.addView(thinDivider())
-                card.addView(
-                    deviceRow(
-                        peer.deviceName.ifBlank { peer.deviceId },
-                        pairedSubtitle(peer.host, peer.port) + directionSuffix(peer)
-                    )
-                )
-            }
-        }
-        contentBox.addView(card)
-        renderPrivateAp(pair)
-        contentBox.addView(spacer(16))
-        contentBox.addView(title("Na mesma Wi‑Fi"))
-        val nearbyCard = cardColumn()
-        val unpaired = pair?.nearby?.filter { !it.paired }.orEmpty()
-        if (unpaired.isEmpty()) {
-            nearbyCard.addView(
-                emptyHint("Nenhum peer na Wi‑Fi. PC e celular precisam da mesma rede (não guest/VLAN).")
-            )
-        } else {
-            unpaired.forEachIndexed { i, peer ->
-                if (i > 0) nearbyCard.addView(thinDivider())
-                nearbyCard.addView(
-                    deviceRow(
-                        peer.deviceName.ifBlank { peer.deviceId },
-                        "Visível · ${peer.host}:${peer.port}"
-                    ) {
-                        addView(
-                            primaryButton("Linkar") {
-                                runPairAction("request", peer.deviceId)
-                            }
-                        )
-                    }
-                )
-            }
-        }
-        contentBox.addView(nearbyCard)
-    }
-
-    private fun renderPrivateAp(pair: PairStatusResponse?) {
-        contentBox.addView(spacer(16))
-        contentBox.addView(title("Rede privada (sem senha)"))
-        val card = cardColumn()
-        card.addView(
-            muted(
-                "Somente o PC hospeda esta rede. O celular entra nela e continua com " +
-                    "internet pelo próprio Wi‑Fi do PC. Nome e senha são derivados do " +
-                    "pareamento, então você não digita nada."
-            )
-        )
-        card.addView(spacer(10))
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        row.addView(primaryButton("Conectar sem senha") { joinPrivateAp() })
-        row.addView(spacerH(8))
-        row.addView(dangerButton("Esquecer") { forgetPrivateAp() })
-        card.addView(row)
-        card.addView(spacer(8))
-        card.addView(
-            muted("No PC: atena-sync ap up --peer <id-deste-celular> (precisa root).")
-        )
-        val targets = pair?.pairedDevices.orEmpty()
-        if (targets.isNotEmpty()) {
-            card.addView(spacer(8))
-            card.addView(muted("Pares disponíveis: " + targets.joinToString { it.deviceName.ifBlank { it.deviceId.take(8) } }))
-        }
-        contentBox.addView(card)
-    }
-
     private fun joinPrivateAp() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.NEARBY_WIFI_DEVICES), requestNearby)
-            toast("Autorize 'Wi‑Fi por perto' e toque de novo")
+            ui.toast("Autorize 'Wi‑Fi por perto' e toque de novo")
             return
         }
         val server = SyncApp.serverOrNull() ?: run {
-            toast("Serviço não está pronto")
+            ui.toast("Serviço não está pronto")
             return
         }
         val db = server.database() ?: return
@@ -943,7 +2509,7 @@ class MainActivity : Activity() {
             .ifEmpty { db.pairedDeviceIds().toList() }
             .filter { it != db.deviceId() }
         if (ids.isEmpty()) {
-            toast("Pareie com o PC primeiro")
+            ui.toast("Pareie com o PC primeiro")
             return
         }
         var lastSsid = ""
@@ -953,32 +2519,116 @@ class MainActivity : Activity() {
             ApSuggestion.suggest(this, creds).message
         }
         lastApSsid = lastSsid
-        toast(messages.lastOrNull() ?: "nada a fazer")
+        ui.toast(messages.lastOrNull() ?: "nada a fazer")
     }
 
     private fun forgetPrivateAp() {
         val ssid = lastApSsid
         if (ssid.isBlank()) {
-            toast("Nenhuma rede privada registrada nesta sessão")
+            ui.toast("Nenhuma rede privada registrada nesta sessão")
             return
         }
         val result = ApSuggestion.forget(this, ssid)
-        toast(result.message)
+        ui.toast(result.message)
         if (result.ok) lastApSsid = ""
     }
 
-    /** `→ ok 12ms 3 itens 120 KB/s` for the link that reaches this peer. */
-    private fun directionSuffix(peer: PeerDto): String {
-        val link = lastStatus?.links?.firstOrNull { it.peerDeviceId == peer.deviceId } ?: return ""
-        val directions = link.directions ?: return ""
-        val lane = if (link.kind == "ap") "AP privado" else "LAN"
-        fun fmt(dir: DirectionDto): String = buildString {
-            append(if (dir.ok) "✓" else "✗")
-            dir.latencyMs?.let { append(" ${it}ms") }
-            if (dir.items > 0) append(" · ${dir.items} itens")
-            if (dir.bytesPerSec > 1) append(" · ${humanRate(dir.bytesPerSec)}")
+    // --- lookups and formatting -----------------------------------------
+
+    private fun peerById(deviceId: String): PeerDto? {
+        if (deviceId.isBlank()) return null
+        return lastPair?.pairedDevices?.firstOrNull { it.deviceId == deviceId }
+            ?: lastPair?.nearby?.firstOrNull { it.deviceId == deviceId }
+            ?: lastStatus?.peers?.firstOrNull { it.deviceId == deviceId }
+    }
+
+    private fun linkFor(deviceId: String): LinkDto? =
+        lastStatus?.links?.firstOrNull { it.peerDeviceId == deviceId }
+
+    private fun emptyCard(icon: Int, titleText: String, hint: String): View =
+        ui.surfaceCard(0).apply { addView(ui.emptyState(icon, titleText, hint)) }
+
+    private fun deviceIcon(peer: PeerDto?): Int = when {
+        peer == null -> R.drawable.ic_devices
+        peer.deviceName.contains("pc", ignoreCase = true) ||
+            peer.deviceName.contains("desktop", ignoreCase = true) -> R.drawable.ic_laptop
+        else -> R.drawable.ic_phone
+    }
+
+    private fun transportIcon(id: String): Int = when (id) {
+        "lan" -> R.drawable.ic_lan
+        "ap_host", "ap_join" -> R.drawable.ic_lock
+        "hub_wifi", "hub_cellular" -> R.drawable.ic_server
+        "p2p_remote" -> R.drawable.ic_link
+        else -> R.drawable.ic_lan
+    }
+
+    private fun kindIcon(kind: String): Int = when (kind) {
+        ClipboardService.KIND_IMAGE -> R.drawable.ic_image
+        ClipboardService.KIND_FILES -> R.drawable.ic_file
+        else -> R.drawable.ic_text
+    }
+
+    private fun kindLabel(kind: String): String = when (kind) {
+        ClipboardService.KIND_IMAGE -> "Imagem"
+        ClipboardService.KIND_FILES -> "Arquivo"
+        else -> "Texto"
+    }
+
+    private fun linksForTransport(id: String): List<LinkDto> = lastStatus?.links.orEmpty().filter { link ->
+        when (id) {
+            "lan" -> link.kind == "lan"
+            "ap_host" -> link.kind == "ap" && !link.method.contains("phone_host")
+            "ap_join" -> link.kind == "ap" && link.method.contains("phone_host")
+            "hub_wifi" -> link.kind == "hub_wifi"
+            "hub_cellular" -> link.kind == "hub_cellular"
+            "p2p_remote" -> link.kind == "p2p_remote" || link.kind == "p2p"
+            "wifi_direct" -> link.kind == "wifi_direct"
+            "bluetooth" -> link.kind == "bluetooth"
+            else -> false
         }
-        return "\n$lane  → ${fmt(directions.outbound)}    ← ${fmt(directions.inbound)}"
+    }
+
+    private fun humanLane(link: LinkDto): String = when (link.kind) {
+        "lan" -> "Rede local"
+        "ap" -> "Rede privada"
+        "hub_wifi" -> "Hub via Wi‑Fi"
+        "hub_cellular" -> "Hub via dados móveis"
+        "wifi_direct" -> "Wi‑Fi Direct"
+        "bluetooth" -> "Bluetooth"
+        else -> link.method.ifBlank { link.kind }
+    }
+
+    private fun humanLaneName(id: String): String = when {
+        id.startsWith("hub") -> "Hub"
+        id.contains("ap") -> "Rede privada"
+        id.contains("lan") -> "Rede local"
+        id.contains("remote") -> "Direto pela internet"
+        else -> id
+    }
+
+    private fun humanTransport(id: String): String = when (id) {
+        "lan" -> "Rede local"
+        "ap_host" -> "Hospedar rede privada"
+        "ap_join" -> "Conectar à rede privada"
+        "hub_wifi" -> "Hub via Wi‑Fi"
+        "hub_cellular" -> "Hub via dados móveis"
+        "p2p_remote" -> "Direto pela internet"
+        "wifi_direct" -> "Wi‑Fi Direct"
+        "bluetooth" -> "Bluetooth"
+        else -> id
+    }
+
+    private fun transportDescription(transport: TransportDto): String = when (transport.id) {
+        "lan" -> "Roteador ou cabo compartilhado; o caminho mais rápido quando os dois estão na mesma rede."
+        "ap_host" -> "Este aparelho hospeda uma rede privada para o outro lado entrar."
+        "ap_join" -> "Entra na rede privada hospedada pelo PC, sem digitar senha."
+        "hub_wifi" -> "Passa pelo hub pela internet quando a rede local não alcança."
+        "hub_cellular" -> "Usa dados móveis para alcançar o hub; consome sua franquia."
+        "p2p_remote" -> "Conexão direta pela internet entre os dispositivos."
+        "wifi_direct" -> "Conexão direta por Wi‑Fi, sem roteador."
+        "bluetooth" -> "Conexão direta por Bluetooth."
+        else -> if (transport.implemented) "Transporte disponível" else "Ainda não disponível"
     }
 
     private fun humanRate(bytesPerSec: Double): String = when {
@@ -993,723 +2643,6 @@ class MainActivity : Activity() {
         else -> "$bytes B"
     }
 
-    private fun renderRequests() {
-        contentBox.addView(title("Pedidos para aceitar"))
-        val pair = lastPair
-        val inbox = cardColumn()
-        if (pair == null || pair.inbox.isEmpty()) {
-            inbox.addView(emptyHint("Nenhum pedido agora."))
-        } else {
-            pair.inbox.forEachIndexed { i, offer ->
-                if (i > 0) inbox.addView(thinDivider())
-                inbox.addView(
-                    deviceRow(
-                        offer.fromDeviceName.ifBlank { offer.fromDeviceId },
-                        "Quer linkar · ${fmt(offer.at)}"
-                    ) {
-                        addView(
-                            primaryButton("Aceitar") {
-                                runPairAction("accept", offer.fromDeviceId)
-                            }.also { (it.layoutParams as LinearLayout.LayoutParams).weight = 1f }
-                        )
-                        addView(spacerH(8))
-                        addView(
-                            dangerButton("Recusar") {
-                                runPairAction("reject", offer.fromDeviceId)
-                            }.also { (it.layoutParams as LinearLayout.LayoutParams).weight = 1f }
-                        )
-                    }
-                )
-            }
-        }
-        contentBox.addView(inbox)
-        contentBox.addView(spacer(16))
-        contentBox.addView(title("Pedidos enviados"))
-        val out = cardColumn()
-        if (pair == null || pair.outgoing.isEmpty()) {
-            out.addView(emptyHint("Nada pendente."))
-        } else {
-            pair.outgoing.forEachIndexed { i, offer ->
-                if (i > 0) out.addView(thinDivider())
-                out.addView(
-                    deviceRow(
-                        "Aguardando aceite",
-                        "${offer.fromDeviceName.ifBlank { "peer" }} · ${fmt(offer.at)}"
-                    )
-                )
-            }
-        }
-        contentBox.addView(out)
-    }
-
-    private fun renderManual() {
-        contentBox.addView(title("Linkar manualmente"))
-        contentBox.addView(muted("Cole o token do outro Atena Sync (mesmo valor nos dois)."))
-        contentBox.addView(spacer(10))
-        val card = cardColumn()
-        card.setPadding(dp(14), dp(14), dp(14), dp(14))
-        card.addView(muted("Token deste aparelho"))
-        card.addView(
-            TextView(this).apply {
-                text = SyncApp.serverOrNull()?.token?.ifBlank { "—" } ?: "—"
-                typeface = Typeface.MONOSPACE
-                setTextColor(color(R.color.text_primary))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(0, dp(4), 0, dp(12))
-            }
-        )
-        val input = EditText(this).apply {
-            setText(manualTokenDraft)
-            hint = "Token do outro dispositivo"
-            setHintTextColor(color(R.color.text_muted))
-            setTextColor(color(R.color.text_primary))
-            inputType = InputType.TYPE_CLASS_TEXT
-            background = fieldBg()
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            addTextChangedListener(SimpleWatcher { manualTokenDraft = it })
-        }
-        card.addView(input)
-        card.addView(spacer(10))
-        card.addView(
-            primaryButton("Aplicar token") {
-                val token = manualTokenDraft.trim()
-                if (token.length < 8) {
-                    toast("Token muito curto")
-                    return@primaryButton
-                }
-                val db = SyncApp.serverOrNull()?.database() ?: run {
-                    toast("Serviço não está pronto")
-                    return@primaryButton
-                }
-                uiScope.launch {
-                    val ok = withContext(Dispatchers.IO) {
-                        runCatching {
-                            db.setAuthToken(token)
-                            PairingPrefs.saveToken(this@MainActivity, token)
-                            true
-                        }.getOrDefault(false)
-                    }
-                    toast(if (ok) "Token atualizado" else "Falha ao salvar token")
-                    refreshAsync()
-                }
-            }
-        )
-        contentBox.addView(card)
-    }
-
-    private fun renderTransports() {
-        val status = lastStatus
-        contentBox.addView(title("Transportes"))
-        contentBox.addView(muted("Rede atual: ${humanNetwork(status?.network.orEmpty())}"))
-        contentBox.addView(spacer(10))
-        val card = cardColumn()
-        val transports = status?.transports.orEmpty()
-        if (transports.isEmpty()) {
-            card.addView(emptyHint("Carregando transportes…"))
-        } else {
-            transports.forEachIndexed { i, t ->
-                if (i > 0) card.addView(thinDivider())
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(14), dp(10), dp(14), dp(10))
-                }
-                val texts = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                texts.addView(
-                    TextView(this).apply {
-                        text = humanTransport(t.id)
-                        setTextColor(color(R.color.text_primary))
-                        typeface = Typeface.DEFAULT_BOLD
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    }
-                )
-                texts.addView(
-                    TextView(this).apply {
-                        text = transportDetail(t)
-                        setTextColor(color(R.color.text_muted))
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    }
-                )
-                row.addView(texts)
-                row.addView(
-                    Switch(this).apply {
-                        isChecked = t.enabled
-                        isEnabled = t.implemented
-                        setOnCheckedChangeListener { _, checked ->
-                            setTransport(t.id, checked)
-                        }
-                    }
-                )
-                card.addView(row)
-            }
-        }
-        contentBox.addView(card)
-        contentBox.addView(spacer(16))
-        contentBox.addView(title("Hub (fallback internet)"))
-        val hubCard = cardColumn()
-        hubCard.setPadding(dp(14), dp(14), dp(14), dp(14))
-        val url = EditText(this).apply {
-            setText(hubUrlDraft)
-            hint = "URL do hub"
-            setHintTextColor(color(R.color.text_muted))
-            setTextColor(color(R.color.text_primary))
-            background = fieldBg()
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            addTextChangedListener(SimpleWatcher { hubUrlDraft = it })
-        }
-        val token = EditText(this).apply {
-            setText(hubTokenDraft)
-            hint = "Token do hub"
-            setHintTextColor(color(R.color.text_muted))
-            setTextColor(color(R.color.text_primary))
-            background = fieldBg()
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            addTextChangedListener(SimpleWatcher { hubTokenDraft = it })
-        }
-        hubCard.addView(url)
-        hubCard.addView(spacer(8))
-        hubCard.addView(token)
-        hubCard.addView(spacer(10))
-        hubCard.addView(
-            primaryButton("Salvar hub") {
-                val db = SyncApp.serverOrNull()?.database() ?: run {
-                    toast("Serviço não está pronto")
-                    return@primaryButton
-                }
-                uiScope.launch {
-                    withContext(Dispatchers.IO) {
-                        db.setHub(
-                            hubUrlDraft.trim().ifBlank { null },
-                            hubTokenDraft.trim().ifBlank { null }
-                        )
-                        SyncApp.serverOrNull()?.orchestrator()?.refreshHubLink()
-                    }
-                    toast("Hub salvo")
-                    refreshAsync()
-                }
-            }
-        )
-        contentBox.addView(hubCard)
-    }
-
-    private fun renderAppsConnected() {
-        contentBox.addView(title("Apps conectados"))
-        val card = cardColumn()
-        val apps = lastStatus?.apps.orEmpty()
-        if (apps.isEmpty() && lastInstances.isEmpty()) {
-            card.addView(emptyHint("Nenhum app sincronizou ainda. Abra Jotter ou Agenda."))
-        } else {
-            apps.forEachIndexed { i, app ->
-                if (i > 0) card.addView(thinDivider())
-                card.addView(
-                    deviceRow(
-                        "${app.deviceName.ifBlank { app.deviceId }} · ${app.stream}",
-                        "${app.lastPushed}↑ ${app.lastPulled}↓ · ${fmt(app.lastSyncAt)}"
-                    )
-                )
-            }
-        }
-        contentBox.addView(card)
-        if (lastInstances.isNotEmpty()) {
-            contentBox.addView(spacer(16))
-            contentBox.addView(title("Instâncias registradas"))
-            val instCard = cardColumn()
-            lastInstances.forEachIndexed { i, inst ->
-                if (i > 0) instCard.addView(thinDivider())
-                instCard.addView(
-                    deviceRow(
-                        inst.name.ifBlank { inst.instanceId },
-                        "markers: ${inst.markers.joinToString().ifBlank { "—" }} · ${inst.deviceId.take(8)}"
-                    )
-                )
-            }
-            contentBox.addView(instCard)
-        }
-    }
-
-    private fun renderStreams() {
-        contentBox.addView(title("Streams"))
-        val card = cardColumn()
-        val streams = lastStatus?.streams.orEmpty()
-        if (streams.isEmpty()) {
-            card.addView(emptyHint("Sem dados de stream ainda."))
-        } else {
-            streams.forEachIndexed { i, stream ->
-                if (i > 0) card.addView(thinDivider())
-                val via = when {
-                    stream.lastVia.isBlank() -> "—"
-                    stream.lastTarget.isBlank() -> stream.lastVia
-                    else -> "${stream.lastVia} → ${stream.lastTarget}"
-                }
-                card.addView(
-                    deviceRow(
-                        stream.id,
-                        buildString {
-                            append(if (stream.lastSyncAt > 0) fmt(stream.lastSyncAt) else "ainda não")
-                            append(" · ")
-                            append(if (stream.lastOk) "ok" else "erro")
-                            append(" · ")
-                            append(via)
-                        }
-                    )
-                )
-            }
-        }
-        contentBox.addView(card)
-        val r = lastStatus?.replicas
-        if (r != null) {
-            contentBox.addView(spacer(10))
-            contentBox.addView(
-                muted("Réplicas · notes ${r.notes} · events ${r.events} · timers ${r.timers}")
-            )
-        }
-    }
-
-    private fun setTransport(id: String, enabled: Boolean) {
-        val server = SyncApp.serverOrNull() ?: return
-        uiScope.launch {
-            withContext(Dispatchers.IO) {
-                val policy = server.connections()?.policy() ?: return@withContext
-                policy.apply(mapOf(id to enabled))
-                server.database()?.let { policy.persist(it) }
-            }
-            toast("Transportes atualizados")
-            refreshAsync()
-        }
-    }
-
-    private fun runPairAction(kind: String, deviceId: String) {
-        val pairing = SyncApp.serverOrNull()?.pairing() ?: run {
-            toast("Serviço não está pronto")
-            return
-        }
-        uiScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                when (kind) {
-                    "request" -> pairing.requestLink(deviceId)
-                    "accept" -> pairing.accept(deviceId)
-                    "reject" -> pairing.reject(deviceId)
-                    else -> PairActionResponse(ok = false, message = "ação desconhecida")
-                }
-            }
-            toast(result.message)
-            refreshAsync()
-        }
-    }
-
-    private data class Snapshot(
-        val status: StatusResponse?,
-        val pair: PairStatusResponse?,
-        val history: List<SyncHistorySample>,
-        val instances: List<InstanceDto>,
-        val clipboardItems: List<ClipboardItemDto>,
-        val clipboardState: ClipboardStateResponse,
-        val notificationItems: List<NotificationItemDto>,
-        val notificationState: NotificationStateResponse
-    )
-
-    /**
-     * Clipboard history that follows the PC. The keyboard is what reads the
-     * phone clipboard (Android blocks background reads for the app); this tab
-     * is where the user sends, pauses and copies an entry by hand.
-     */
-    private fun renderClipboard() {
-        val cs = lastClipboardState
-        contentBox.addView(title("Clipboard"))
-        contentBox.addView(
-            muted(
-                if (!cs.enabled) "Desligado neste aparelho"
-                else "${cs.items} itens · ${humanBytes(cs.bytes)} · teto ${humanBytes(cs.maxBytes)} por item"
-            )
-        )
-        contentBox.addView(spacer(12))
-
-        val control = cardColumn()
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-        }
-        val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        info.addView(
-            TextView(this).apply {
-                text = if (cs.paused) "Pausado" else "Sincronizando"
-                setTextColor(color(if (cs.paused) R.color.danger else R.color.text_primary))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.DEFAULT_BOLD
-            }
-        )
-        info.addView(muted(if (cs.paused) "Nada entra nem sai" else "Texto, imagem e arquivo com o PC"))
-        row.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(
-            primaryButton(if (cs.paused) "Retomar" else "Pausar") {
-                val server = SyncApp.serverOrNull() ?: return@primaryButton
-                uiScope.launch {
-                    withContext(Dispatchers.IO) {
-                        runCatching { server.clipboard()?.setPaused(!cs.paused) }
-                    }
-                    refreshAsync()
-                }
-            }
-        )
-        control.addView(row)
-        control.addView(thinDivider())
-        val clearBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-        }
-        clearBar.addView(
-            dangerButton("Limpar histórico") {
-                val server = SyncApp.serverOrNull() ?: return@dangerButton
-                uiScope.launch {
-                    withContext(Dispatchers.IO) { runCatching { server.clipboard()?.clear() } }
-                    refreshAsync()
-                }
-            }
-        )
-        clearBar.addView(spacerH(8))
-        clearBar.addView(
-            primaryButton("Enviar clipboard agora") { sendLocalClipboard(true) }
-        )
-        control.addView(clearBar)
-        control.addView(thinDivider())
-        val shareBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(14), dp(0), dp(14), dp(12))
-        }
-        shareBar.addView(muted("Arquivo copiado? O app envia ao abrir esta tela."))
-        control.addView(shareBar)
-        contentBox.addView(control)
-
-        contentBox.addView(spacer(16))
-        contentBox.addView(section("Histórico"))
-        contentBox.addView(spacer(6))
-        val card = cardColumn()
-        if (lastClipboardItems.isEmpty()) {
-            card.addView(emptyHint("Nada ainda. Copie algo no PC ou use o teclado Atena."))
-        } else {
-            lastClipboardItems.asReversed().forEachIndexed { i, item ->
-                if (i > 0) card.addView(thinDivider())
-                val preview = when (item.kind) {
-                    "image" -> "Imagem · ${item.fileName.ifBlank { "clipboard" }}"
-                    "files" -> "Arquivo · ${item.fileName.ifBlank { "arquivo" }}"
-                    else -> item.text.take(120).ifBlank { "(vazio)" }
-                }
-                card.addView(
-                    deviceRow(
-                        preview + if (item.skipped) " · grande demais" else "",
-                        "${kindLabel(item.kind)} · ${item.originName.ifBlank { item.originDeviceId.take(8) }}" +
-                            "${if (item.sizeBytes > 0) " · ${humanBytes(item.sizeBytes)}" else ""}"
-                    ) {
-                        if (!item.skipped && item.kind == "text") {
-                            addView(
-                                primaryButton("Copiar") {
-                                    val manager = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                                    manager.setPrimaryClip(android.content.ClipData.newPlainText("Atena", item.text))
-                                    toast("Copiado")
-                                }
-                            )
-                        }
-                    }
-                )
-            }
-        }
-        contentBox.addView(card)
-    }
-
-    private fun renderNotifications() {
-        val ns = lastNotificationState
-        val accessOk = notificationAccessEnabled()
-        contentBox.addView(title("Notificações"))
-        contentBox.addView(
-            muted(
-                if (!ns.enabled) "Desligado neste aparelho"
-                else "${ns.items} itens · histórico ${ns.history}"
-            )
-        )
-        contentBox.addView(spacer(12))
-
-        val control = cardColumn()
-        if (!accessOk) {
-            val warn = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-            }
-            warn.addView(
-                TextView(this).apply {
-                    text = "Acesso a notificações desligado"
-                    setTextColor(color(R.color.danger))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    typeface = Typeface.DEFAULT_BOLD
-                }
-            )
-            warn.addView(muted("Sem isso o celular não envia WhatsApp/e-mail para o PC."))
-            warn.addView(spacer(8))
-            warn.addView(
-                primaryButton("Abrir configuração") {
-                    startActivity(
-                        android.content.Intent(
-                            android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
-                        )
-                    )
-                }
-            )
-            control.addView(warn)
-            control.addView(thinDivider())
-        }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-        }
-        val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        info.addView(
-            TextView(this).apply {
-                text = if (ns.paused) "Pausado" else "Sincronizando"
-                setTextColor(color(if (ns.paused) R.color.danger else R.color.text_primary))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.DEFAULT_BOLD
-            }
-        )
-        info.addView(muted(if (ns.paused) "Nada entra nem sai" else "Só envia: o que aparece aqui vai para o PC"))
-        row.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(
-            primaryButton(if (ns.paused) "Retomar" else "Pausar") {
-                val server = SyncApp.serverOrNull() ?: return@primaryButton
-                uiScope.launch {
-                    withContext(Dispatchers.IO) {
-                        runCatching { server.notifications()?.setPaused(!ns.paused) }
-                    }
-                    refreshAsync()
-                }
-            }
-        )
-        control.addView(row)
-        control.addView(thinDivider())
-        val clearBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-        }
-        clearBar.addView(
-            dangerButton("Limpar histórico") {
-                val server = SyncApp.serverOrNull() ?: return@dangerButton
-                uiScope.launch {
-                    withContext(Dispatchers.IO) { runCatching { server.notifications()?.clear() } }
-                    refreshAsync()
-                }
-            }
-        )
-        control.addView(clearBar)
-        contentBox.addView(control)
-
-        contentBox.addView(spacer(16))
-        contentBox.addView(section("Histórico"))
-        contentBox.addView(spacer(6))
-        val card = cardColumn()
-        if (lastNotificationItems.isEmpty()) {
-            card.addView(emptyHint("Nada ainda. Espere um popup no celular ou no PC."))
-        } else {
-            lastNotificationItems.asReversed().forEachIndexed { i, item ->
-                if (i > 0) card.addView(thinDivider())
-                val headline = item.title.ifBlank { item.appName }.ifBlank { "(sem título)" }
-                card.addView(
-                    deviceRow(
-                        headline,
-                        buildString {
-                            append(item.appName.ifBlank { item.appId })
-                            append(" · ")
-                            append(item.originName.ifBlank { item.originDeviceId.take(8) })
-                            if (item.body.isNotBlank()) {
-                                append(" · ")
-                                append(item.body.take(80))
-                            }
-                        }
-                    )
-                )
-            }
-        }
-        contentBox.addView(card)
-    }
-
-    private fun notificationAccessEnabled(): Boolean {
-        val flat = android.provider.Settings.Secure.getString(
-            contentResolver,
-            "enabled_notification_listeners"
-        ).orEmpty()
-        return flat.split(':').any { it.contains(packageName) }
-    }
-
-    private fun kindLabel(kind: String): String = when (kind) {
-        "image" -> "imagem"
-        "files" -> "arquivo"
-        else -> "texto"
-    }
-
-    private fun title(text: String): TextView =
-        TextView(this).apply {
-            this.text = text
-            setTextColor(color(R.color.text_primary))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, dp(8))
-        }
-
-    private fun section(text: String): TextView =
-        TextView(this).apply {
-            this.text = text
-            setTextColor(color(R.color.text_primary))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = Typeface.DEFAULT_BOLD
-        }
-
-    private fun muted(text: String): TextView =
-        TextView(this).apply {
-            this.text = text
-            setTextColor(color(R.color.text_muted))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-
-    private fun emptyHint(text: String): TextView =
-        TextView(this).apply {
-            this.text = text
-            setTextColor(color(R.color.text_muted))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(14), dp(16), dp(14), dp(16))
-        }
-
-    private fun cardColumn(): LinearLayout =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_card)
-        }
-
-    private fun deviceRow(
-        title: String,
-        subtitle: String,
-        actions: (LinearLayout.() -> Unit)? = null
-    ): View {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-        }
-        row.addView(
-            TextView(this).apply {
-                text = title
-                setTextColor(color(R.color.text_primary))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.DEFAULT_BOLD
-            }
-        )
-        row.addView(
-            TextView(this).apply {
-                text = subtitle
-                setTextColor(color(R.color.text_muted))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(0, dp(2), 0, if (actions != null) dp(10) else 0)
-            }
-        )
-        if (actions != null) {
-            val bar = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            bar.actions()
-            row.addView(bar)
-        }
-        return row
-    }
-
-    private fun statChip(label: String, value: String, weight: Float): View {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_chip)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight)
-                .also { it.marginEnd = dp(6) }
-        }
-        box.addView(muted(label))
-        box.addView(
-            TextView(this).apply {
-                text = value
-                setTextColor(color(R.color.text_primary))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, dp(4), 0, 0)
-            }
-        )
-        return box
-    }
-
-    private fun primaryButton(label: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            isAllCaps = false
-            setTextColor(color(R.color.on_accent))
-            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_button_primary)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener { onClick() }
-        }
-
-    private fun dangerButton(label: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            isAllCaps = false
-            setTextColor(color(R.color.danger))
-            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_button_danger)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener { onClick() }
-        }
-
-    private fun fieldBg() = GradientDrawable().apply {
-        cornerRadius = dp(8).toFloat()
-        setStroke(dp(1), color(R.color.outline))
-        setColor(color(R.color.surface_elevated))
-    }
-
-    private fun divider(): View =
-        View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
-            setBackgroundColor(color(R.color.outline))
-        }
-
-    private fun thinDivider(): View =
-        View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
-                .also { it.marginStart = dp(14); it.marginEnd = dp(14) }
-            setBackgroundColor(color(R.color.outline))
-        }
-
-    private fun spacer(h: Int): View =
-        View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(h))
-        }
-
-    private fun spacerH(w: Int): View =
-        View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(w), 1) }
-
-    private fun toast(msg: String) =
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-
-    private fun dp(value: Int): Int =
-        TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value.toFloat(),
-            resources.displayMetrics
-        ).toInt()
-
-    private fun color(id: Int): Int = ContextCompat.getColor(this, id)
-
     private fun pairedSubtitle(host: String, port: Int): String {
         if (host.isNotBlank()) return "Linkado · $host:$port"
         val viaHub = lastStatus?.preferredLink?.startsWith("hub") == true ||
@@ -1721,26 +2654,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun humanTransport(id: String): String = when (id) {
-        "lan" -> "LAN / AP local (PC)"
-        "hub_wifi" -> "Hub via Wi‑Fi"
-        "hub_cellular" -> "Hub via celular"
-        "wifi_direct" -> "Wi‑Fi Direct"
-        "bluetooth" -> "Bluetooth"
-        else -> id
-    }
-
-    private fun transportDetail(t: TransportDto): String = when {
-        !t.implemented -> "Ainda não disponível"
-        !t.available -> when (t.reason) {
-            "no_peers" -> "Nenhum peer na rede"
-            "hub_not_configured" -> "Hub não configurado"
-            "wrong_network" -> "Rede incompatível"
-            else -> t.reason.ifBlank { "Indisponível" }
-        }
-        else -> "Disponível"
-    }
-
     private fun humanNetwork(raw: String): String = when (raw) {
         "wifi_or_ethernet", "wifi", "ethernet" -> "Wi‑Fi / Ethernet"
         "cellular" -> "Celular"
@@ -1750,28 +2663,28 @@ class MainActivity : Activity() {
 
     private fun fmt(epochMs: Long): String {
         if (epochMs <= 0L) return "—"
-        return SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(epochMs))
+        return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(epochMs))
     }
 
-    private class SimpleWatcher(private val onChange: (String) -> Unit) : android.text.TextWatcher {
-        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-        override fun afterTextChanged(s: android.text.Editable?) {
-            onChange(s?.toString().orEmpty())
-        }
-    }
+    private fun toast(message: String) = ui.toast(message)
+
+    private fun dp(value: Int): Int = ui.dp(value)
+
+    private fun color(id: Int): Int = ui.color(id)
+
+    // --- chart -----------------------------------------------------------
 
     private class HistoryChartView(
         context: android.content.Context,
         private val samples: List<SyncHistorySample>
     ) : View(context) {
         private val colors = mapOf(
-            "jotter" to 0xFF3DAEE9.toInt(),
-            "agenda" to 0xFF27AE60.toInt(),
-            "agenda-timers" to 0xFFF39C12.toInt()
+            "jotter" to 0xFFF4C44E.toInt(),
+            "agenda" to 0xFF80DBAD.toInt(),
+            "agenda-timers" to 0xFF7FB2FF.toInt()
         )
         private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0x33FFFFFF
+            color = 0x22FFFFFF
             strokeWidth = 1f
             style = Paint.Style.STROKE
         }
@@ -1815,7 +2728,7 @@ class MainActivity : Activity() {
                     val y = padT + h - (rawY / maxScore) * h
                     if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
                 }
-                linePaint.color = colors[stream] ?: 0xFFB0B3B8.toInt()
+                linePaint.color = colors[stream] ?: 0xFF999FAE.toInt()
                 canvas.drawPath(path, linePaint)
             }
         }

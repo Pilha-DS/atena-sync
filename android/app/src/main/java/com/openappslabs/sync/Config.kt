@@ -65,9 +65,9 @@ data class Config(
     val maxSnapshotBytes: Long = 8L * 1024L * 1024L,
     val maxBlobBytes: Long = 256L * 1024L * 1024L,
     /**
-     * The universal path never talks to the hub. This flag keeps the *legacy*
-     * streams (notes, agenda) bridged to the hub while the old clients exist;
-     * it flips to `false` when they migrate.
+     * Legacy hub bridge: the old notes/agenda streams are still copied to the
+     * hub while old clients exist. The universal app streams have their own
+     * hub lane and do not depend on this flag.
      */
     val legacyHub: Boolean = true
 ) {

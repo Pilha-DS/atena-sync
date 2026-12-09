@@ -62,7 +62,12 @@ class SyncActivity {
         )
     }
 
-    fun recordRemote(stream: String, via: String, target: String, ok: Boolean) {
+    /**
+     * One stream's outcome against a remote lane. [error] is the failure text
+     * kept for the status page; a success never overwrites the last failure,
+     * so the reason survives until the next failure replaces it.
+     */
+    fun recordRemote(stream: String, via: String, target: String, ok: Boolean, error: String? = null) {
         val now = System.currentTimeMillis()
         val current = streams[stream]
         streams[stream] = StreamStatus(
@@ -71,7 +76,8 @@ class SyncActivity {
             lastOk = ok,
             lastVia = via,
             lastTarget = target.ifBlank { current?.lastTarget.orEmpty() },
-            lastErrorAt = if (ok) (current?.lastErrorAt ?: 0L) else now
+            lastErrorAt = if (ok) (current?.lastErrorAt ?: 0L) else now,
+            lastError = if (ok) current?.lastError.orEmpty() else errorText(error, current?.lastError)
         )
         appendHistory(
             SyncHistorySample(
@@ -118,8 +124,19 @@ class SyncActivity {
             lastOk = ok,
             lastVia = current?.lastVia?.ifBlank { "app" } ?: "app",
             lastTarget = current?.lastTarget.orEmpty(),
-            lastErrorAt = if (ok) (current?.lastErrorAt ?: 0L) else now
+            lastErrorAt = if (ok) (current?.lastErrorAt ?: 0L) else now,
+            lastError = current?.lastError.orEmpty()
         )
+    }
+
+    /** Message kept short and single-line: it is shown next to the stream row. */
+    private fun errorText(error: String?, previous: String?): String {
+        val text = error?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        return when {
+            text.isNotBlank() -> text.take(ERROR_TEXT_CAP)
+            previous.isNullOrBlank() -> "falha sem detalhe"
+            else -> previous
+        }
     }
 }
 
@@ -138,7 +155,9 @@ data class StreamStatus(
     val lastOk: Boolean = false,
     val lastVia: String = "",
     val lastTarget: String = "",
-    val lastErrorAt: Long = 0L
+    val lastErrorAt: Long = 0L,
+    /** Text of the last failure; empty while the stream never failed. */
+    val lastError: String = ""
 )
 
 data class SyncHistorySample(
@@ -152,3 +171,6 @@ data class SyncHistorySample(
 )
 
 private const val HISTORY_CAP = 500
+
+/** Longest failure text kept in memory; long stack traces add nothing to the UI. */
+private const val ERROR_TEXT_CAP = 240

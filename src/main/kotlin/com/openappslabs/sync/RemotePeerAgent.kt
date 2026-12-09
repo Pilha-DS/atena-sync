@@ -131,12 +131,18 @@ class RemotePeerAgent(
         val seen = mutableSetOf<String>()
         for (device in hub.presence()) {
             if (device.deviceId == self) continue
-            val host = device.endpoint.removePrefix("http://").removePrefix("https://")
+            // What the device reports about itself wins. `endpoint` is filled
+            // by the hub when the device sends nothing, and then it names the
+            // *hub*, not the peer — using it first would overwrite the peer's
+            // real LAN address with the server's.
+            val endpointHost = device.endpoint
+                .removePrefix("http://").removePrefix("https://")
                 .substringBefore('/').substringBefore(':')
-                .ifBlank { device.lanHost }
-            val port = device.endpoint.substringAfterLast(':', "").toIntOrNull()
-                ?.takeIf { it > 0 }
-                ?: device.lanPort
+                .takeIf { it.isNotBlank() }
+            val endpointPort = device.endpoint.substringAfterLast(':', "")
+                .toIntOrNull()?.takeIf { it > 0 }
+            val host = device.lanHost.trim().ifBlank { endpointHost.orEmpty() }
+            val port = device.lanPort.takeIf { it > 0 } ?: endpointPort ?: 0
             if (host.isBlank() || port !in 1..65535) continue
             seen += device.deviceId
             peers.upsert(

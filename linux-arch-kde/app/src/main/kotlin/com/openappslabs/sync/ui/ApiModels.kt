@@ -87,8 +87,11 @@ data class TransportsResponse(
 @Serializable
 data class TransportsUpdateRequest(
     val lan: Boolean? = null,
+    val ap_host: Boolean? = null,
+    val ap_join: Boolean? = null,
     val hub_wifi: Boolean? = null,
     val hub_cellular: Boolean? = null,
+    val p2p_remote: Boolean? = null,
     val wifi_direct: Boolean? = null,
     val bluetooth: Boolean? = null
 )
@@ -122,7 +125,9 @@ data class StreamStatusDto(
     val lastOk: Boolean = false,
     val lastVia: String = "",
     val lastTarget: String = "",
-    val lastErrorAt: Long = 0L
+    val lastErrorAt: Long = 0L,
+    /** Text of the last failure, empty while the stream never failed. */
+    val lastError: String = ""
 )
 
 @Serializable
@@ -276,6 +281,13 @@ data class ClipboardStateResponse(
 @Serializable
 data class ClipboardPauseRequest(
     val paused: Boolean = false
+)
+
+@Serializable
+data class ClipboardPublishResponse(
+    val item: ClipboardItemDto = ClipboardItemDto(),
+    val stored: Boolean = false,
+    val reason: String = ""
 )
 
 @Serializable

@@ -167,14 +167,15 @@ class NotificationService(
         ) { it.readItem() }
     }
 
+    /**
+     * Limpa o histórico local sem resetar o contador de sequência. Resetar
+     * aqui quebrava o sync de vez: o par guarda um cursor alto e todo item
+     * novo (voltar a 1, 2, 3…) caía abaixo dele e nunca mais era puxado.
+     * A sequência é monotônica de propósito — é ela que ordena o protocolo.
+     */
     fun clear() {
         database.write { connection ->
             connection.execute("DELETE FROM notification_items")
-            connection.execute(
-                "INSERT INTO meta(key, value) VALUES(?, '0') " +
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                Database.KEY_NOTIFICATION_SEQ
-            )
         }
         events?.emit(EVENT_NOTIFICATION_STATE, "cleared")
     }
@@ -194,6 +195,7 @@ class NotificationService(
             it.getString(1)
         } in setOf("1", "true", "yes")
 
+    /** Keeps the newest [history] popups; the older ones stop existing. */
     private fun prune(connection: java.sql.Connection) {
         connection.execute(
             "DELETE FROM notification_items WHERE sync_seq <= (" +
@@ -201,6 +203,13 @@ class NotificationService(
             history
         )
     }
+
+    /**
+     * Applies the limit right away. Without this a smaller history only takes
+     * effect on the next publish, so a database that was already over the cap
+     * would stay over it until something new arrived.
+     */
+    fun trimHistory() = database.write { connection -> prune(connection) }
 
     private fun java.sql.ResultSet.readItem() = NotificationItemDto(
         itemId = getString(2),
@@ -223,6 +232,6 @@ class NotificationService(
         /** Shown as the desktop/Android app name when applying a remote popup. */
         const val BRIDGE_APP_NAME = "Atena Sync"
 
-        const val DEFAULT_HISTORY = 300
+        const val DEFAULT_HISTORY = 10
     }
 }

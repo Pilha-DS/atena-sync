@@ -48,8 +48,16 @@ class SyncOrchestrator(
     private val lanPort: Int = DEFAULT_LAN_PORT,
     private val localHost: () -> String? = { null },
     private val apPeers: ApPeerProbe? = null,
-    /** Universal streams: replicated peer-to-peer, never through the hub. */
+    /** Universal streams: replicated peer-to-peer on LAN and AP. */
     private val appReplication: AppReplication? = null,
+    /**
+     * Universal streams over the hub. Only runs when the peer pass moved
+     * nothing, so the LAN keeps the fast cadence and the server only sees what
+     * the local network could not deliver.
+     */
+    private val hubAppReplication: AppReplication? = null,
+    /** Minimum spacing between hub rounds; the peer cadence is the LAN one. */
+    private val hubAppIntervalMs: Long = HUB_APP_INTERVAL_MS,
     /** Metered-network guard; null keeps the old unthrottled behaviour. */
     private val gate: SyncGate? = null,
     /** Heavy outbox drained when an unmetered lane wins. */
@@ -62,6 +70,10 @@ class SyncOrchestrator(
     private val mutex = Mutex()
     private var loopJob: Job? = null
     private val auditJson = Json { encodeDefaults = true; explicitNulls = false }
+
+    /** Last hub round of the universal streams, to space the internet calls. */
+    @Volatile
+    private var lastHubAppRoundAt = 0L
 
     /**
      * Approximate wire size of a payload, used for the direction audit. Text
@@ -231,11 +243,14 @@ class SyncOrchestrator(
 
     private suspend fun convergeLocked() {
         refreshHubLink()
-        // Universal streams have their own loop and their own transports: they
-        // never ride the hub lanes, so this runs regardless of the hub being
-        // configured or reachable.
-        runCatching { appReplication?.converge() }
+        // Universal streams have their own loop and their own transports. The
+        // peer pass runs every cycle; the hub pass is a fallback for what the
+        // local lanes could not deliver.
+        val peerChanged = runCatching { appReplication?.converge() }
             .onFailure { log.debug("app replication failed: {}", it.message) }
+            .getOrNull() ?: 0
+        runCatching { convergeHubApps(peerChanged) }
+            .onFailure { log.debug("hub app replication failed: {}", it.message) }
         // Heavy content only leaves on an unmetered route; the row stays in
         // the outbox otherwise and the next round tries again.
         runCatching { heavyQueue?.drain() }
@@ -254,6 +269,27 @@ class SyncOrchestrator(
             }
             if (ok) return
         }
+    }
+
+    /**
+     * The hub only sees what the local lanes could not deliver.
+     *
+     * A round runs when the peer pass changed nothing (otherwise the peer
+     * already has the snapshot), the hub is configured, and enough time has
+     * passed since the last round. The hub is one account-wide replica: the
+     * same convergence — LWW by `updatedAt`, tie-break by `originDeviceId` —
+     * applies, so a device that comes home merges with the LAN winner instead
+     * of raising a second clock.
+     */
+    private suspend fun convergeHubApps(peerChanged: Int) {
+        val replication = hubAppReplication ?: return
+        if (peerChanged > 0) return
+        val now = System.currentTimeMillis()
+        if (now - lastHubAppRoundAt < hubAppIntervalMs) return
+        if (gate?.canRunHub() == false) return
+        lastHubAppRoundAt = now
+        gate?.markHubRound()
+        replication.converge()
     }
 
     private suspend fun syncAllStreamsWithLocal(link: LinkCandidate): Boolean {
@@ -297,26 +333,46 @@ class SyncOrchestrator(
                 log.debug("peer {} cannot reach us back (inbound blocked)", peer.deviceName)
             }
         }
-        return try {
-            syncJotterLan(link, peer)
-            syncAgendaLan(link, peer)
-            runCatching { syncAgendaTimersLan(link, peer) }
-                .onFailure { log.debug("LAN agenda-timers skipped: {}", it.message) }
+        var ok = hopStream(SyncStreams.JOTTER, via, peer.deviceName) { syncJotterLan(link, peer) }
+        ok = hopStream(SyncStreams.AGENDA, via, peer.deviceName) { syncAgendaLan(link, peer) } && ok
+        hopStream(SyncStreams.AGENDA_TIMERS, via, peer.deviceName, warnOnFailure = false) {
+            syncAgendaTimersLan(link, peer)
+        }
+        if (ok) {
             // AP endpoints are re-discovered by ApPeerProbe; storing them as
             // LAN would create a duplicate lane for the same address.
             if (link.kind == LinkKind.LAN) {
                 lanPresence?.remember(peer.deviceId, peer.host, peer.port, peer.deviceName)
             }
-            activity.recordRemote(SyncStreams.JOTTER, via, peer.deviceName, ok = true)
-            activity.recordRemote(SyncStreams.AGENDA, via, peer.deviceName, ok = true)
-            activity.recordRemote(SyncStreams.AGENDA_TIMERS, via, peer.deviceName, ok = true)
-            true
-        } catch (error: Exception) {
+        } else {
             connections.recordFailure(link.id)
-            activity.recordRemote(SyncStreams.JOTTER, via, peer.deviceName, ok = false)
-            log.warn("{} sync with {} failed: {}", via, peer.deviceName, error.message)
-            false
         }
+        return ok
+    }
+
+    /**
+     * Runs one legacy stream against one lane and records the outcome for that
+     * stream only: a broken agenda must never be reported as a Jotter error.
+     * [warnOnFailure] is off where an old peer simply may not serve the stream.
+     */
+    private suspend fun hopStream(
+        stream: String,
+        via: String,
+        target: String,
+        warnOnFailure: Boolean = true,
+        block: suspend () -> Unit
+    ): Boolean = try {
+        block()
+        activity.recordRemote(stream, via, target, ok = true)
+        true
+    } catch (error: Exception) {
+        activity.recordRemote(stream, via, target, ok = false, error = error.message)
+        if (warnOnFailure) {
+            log.warn("{} sync of {} with {} failed: {}", via, stream, target, error.message)
+        } else {
+            log.debug("{} sync of {} with {} skipped: {}", via, stream, target, error.message)
+        }
+        false
     }
 
     /**
@@ -463,23 +519,16 @@ class SyncOrchestrator(
             connections.recordFailure(link.id)
             return false
         }
-        return try {
-            syncJotterHub(link, url, token)
-            syncAgendaHub(link, url, token)
-            // Older hubs may not expose agenda-timers yet — don't fail the whole hop.
-            runCatching { syncAgendaTimersHub(link, url, token) }
-                .onFailure { log.debug("hub agenda-timers skipped: {}", it.message) }
-            val via = link.kind.name.lowercase()
-            activity.recordRemote(SyncStreams.JOTTER, via, url, ok = true)
-            activity.recordRemote(SyncStreams.AGENDA, via, url, ok = true)
-            activity.recordRemote(SyncStreams.AGENDA_TIMERS, via, url, ok = true)
-            true
-        } catch (error: Exception) {
-            connections.recordFailure(link.id)
-            activity.recordRemote(SyncStreams.JOTTER, link.kind.name.lowercase(), url, ok = false)
-            log.warn("hub sync failed: {}", error.message)
-            false
+        val via = link.kind.name.lowercase()
+        var ok = hopStream(SyncStreams.JOTTER, via, url) { syncJotterHub(link, url, token) }
+        ok = hopStream(SyncStreams.AGENDA, via, url) { syncAgendaHub(link, url, token) } && ok
+        // Older hubs may not expose agenda-timers yet — don't fail the whole hop,
+        // but its own stream still says it failed.
+        hopStream(SyncStreams.AGENDA_TIMERS, via, url, warnOnFailure = false) {
+            syncAgendaTimersHub(link, url, token)
         }
+        if (!ok) connections.recordFailure(link.id)
+        return ok
     }
 
     private suspend fun syncJotterHub(link: LinkCandidate, url: String, token: String) {
@@ -625,5 +674,7 @@ class SyncOrchestrator(
     companion object {
         const val LAN_PERIOD_MS = 10_000L
         const val MAX_ATTEMPTS_PER_TICK = 3
+        /** Hub rounds of the universal streams are spaced to spare the server. */
+        const val HUB_APP_INTERVAL_MS = 60_000L
     }
 }

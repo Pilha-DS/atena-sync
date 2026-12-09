@@ -129,14 +129,16 @@ class ClipboardWatcher(
         val payload = when (item.kind) {
             ClipboardService.KIND_TEXT -> item.text.toByteArray(Charsets.UTF_8)
             else -> {
-                val file = item.blobId.takeIf { it.isNotBlank() }?.let { blobs.path(it) }
-                if (file == null) {
-                    log.debug("clipboard item {} lost its blob", item.itemId)
-                    return false
-                }
-                when (item.kind) {
-                    ClipboardService.KIND_FILES -> null // handled below (needs a path)
-                    else -> Files.readAllBytes(file)
+                if (item.kind == ClipboardService.KIND_FILES) {
+                    null // the file list below needs the paths, not the bytes
+                } else {
+                    val blobId = item.fileBlobs().firstOrNull()?.blobId.orEmpty()
+                    val file = blobId.takeIf { it.isNotBlank() }?.let { blobs.path(it) }
+                    if (file == null) {
+                        log.debug("clipboard item {} lost its blob", item.itemId)
+                        return false
+                    }
+                    Files.readAllBytes(file)
                 }
             }
         }
@@ -359,13 +361,39 @@ class ClipboardWatcher(
     }
 
     /** A file copy arrives as a uri-list; the first readable file becomes a blob. */
+    /**
+     * Writes every file of the item into the received folder and offers them as
+     * one `text/uri-list`, so a multi-file copy pastes together on the desktop.
+     * A name repeated inside the same batch gets a ` (n)` suffix instead of
+     * overwriting its sibling; across batches the same name is reused, which is
+     * what pasting the same file twice should do.
+     */
     private fun writeFilesClipboard(item: ClipboardItemDto): Boolean {
-        val file = item.blobId.takeIf { it.isNotBlank() }?.let { blobs.path(it) } ?: return false
-        val target = receivedDir.resolve(item.fileName.ifBlank { "atena-clipboard" })
         Files.createDirectories(receivedDir)
-        Files.copy(file, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        val uri = target.toUri().toString()
-        return writeClipboard(uri.toByteArray(Charsets.UTF_8), "text/uri-list")
+        val payloads = item.fileBlobs()
+        if (payloads.isEmpty()) return false
+        val used = mutableSetOf<String>()
+        val uris = mutableListOf<String>()
+        for (blob in payloads) {
+            val file = blob.blobId.takeIf { it.isNotBlank() }?.let { blobs.path(it) } ?: return false
+            val name = uniqueName(blob.fileName.ifBlank { "atena-clipboard" }, used)
+            used += name
+            val target = receivedDir.resolve(name)
+            Files.copy(file, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            uris += target.toUri().toString()
+        }
+        return writeClipboard(uris.joinToString("\n").toByteArray(Charsets.UTF_8), "text/uri-list")
+    }
+
+    private fun uniqueName(name: String, used: Set<String>): String {
+        val safe = name.replace('/', '_')
+        if (safe !in used) return safe
+        val dot = safe.lastIndexOf('.')
+        val base = if (dot > 0) safe.substring(0, dot) else safe
+        val extension = if (dot > 0) safe.substring(dot) else ""
+        var index = 1
+        while ("$base ($index)$extension" in used) ++index
+        return "$base ($index)$extension"
     }
 
     // --- helpers ------------------------------------------------------------

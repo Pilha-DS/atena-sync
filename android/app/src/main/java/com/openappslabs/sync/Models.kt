@@ -317,6 +317,7 @@ object SyncStreams {
     const val JOTTER = "jotter"
     const val AGENDA = "agenda"
     const val AGENDA_TIMERS = "agenda-timers"
+    const val CLIPBOARD = "clipboard"
 }
 
 @Serializable
@@ -343,7 +344,9 @@ data class StreamStatusDto(
     val lastOk: Boolean = false,
     val lastVia: String = "",
     val lastTarget: String = "",
-    val lastErrorAt: Long = 0L
+    val lastErrorAt: Long = 0L,
+    /** Text of the last failure, empty while the stream never failed. */
+    val lastError: String = ""
 )
 
 @Serializable
@@ -401,6 +404,19 @@ data class TokenUpdateResponse(
  * nothing on the wire. [skipped] marks an item above the size limit: the
  * metadata arrived, the bytes did not.
  */
+/**
+ * One file payload of a clipboard item. A copy of several files travels as a
+ * single item with a list of these, instead of one item per file, so the other
+ * side can put all of them on its clipboard at once.
+ */
+@Serializable
+data class ClipboardBlobDto(
+    val blobId: String = "",
+    val fileName: String = "",
+    val mimeType: String = "text/plain",
+    val sizeBytes: Long = 0L
+)
+
 @Serializable
 data class ClipboardItemDto(
     val itemId: String = "",
@@ -414,8 +430,20 @@ data class ClipboardItemDto(
     val originName: String = "",
     val createdAt: Long = 0L,
     val applied: Boolean = false,
-    val skipped: Boolean = false
-)
+    val skipped: Boolean = false,
+    val blobs: List<ClipboardBlobDto> = emptyList()
+) {
+    /**
+     * Every file payload of the item. Older peers only fill [blobId], so the
+     * single-blob layout stays valid and is treated as a list of one.
+     */
+    fun fileBlobs(): List<ClipboardBlobDto> {
+        val list = blobs.filter { it.blobId.isNotBlank() }
+        if (list.isNotEmpty()) return list
+        if (blobId.isBlank()) return emptyList()
+        return listOf(ClipboardBlobDto(blobId, fileName, mimeType, sizeBytes))
+    }
+}
 
 @Serializable
 data class ClipboardItemsResponse(
