@@ -109,6 +109,7 @@ completo** do stream como JSON opaco. O daemon não interpreta o conteúdo.
 | `POST /v1/apps/{app_id}/{atena_id}` | push do snapshot (LWW; `baseRevision` → 409) |
 | `DELETE /v1/apps/{app_id}/{atena_id}` | tombstone (um push mais novo ressuscita) |
 | `PUT`/`GET`/`HEAD`/`DELETE` `/v1/apps/{app_id}/{atena_id}/blobs/{nome}` | arquivos do stream |
+| `POST /v1/streams/refresh` | roda um round de replicação na hora (pares + hub) |
 
 As rotas são as mesmas do hub (`/api/v1/apps/…`), então o cliente de um app
 funciona nos dois modos trocando apenas a URL base. Auth é o Bearer do
@@ -133,6 +134,13 @@ empurra/puxa pelo mesmo contrato, usando a escada LAN/AP existente
 moveu nada e o hub está configurado, um segundo passe converge a mesma réplica
 com o hub (`/api/v1/apps/…`) — a `HubAppTransport` é só um transporte a mais, o
 algoritmo é o mesmo. Nenhum protocolo novo.
+
+**Quando o round acontece:** um push ou uma remoção local (`POST`/`DELETE` em
+`/v1/apps/…`) acorda um round na hora — a escrita não fica esperando o tick de
+10 s (pares) nem o de 60 s (hub). O app também pode pedir explicitamente com
+`POST /v1/streams/refresh`, que roda o passe de pares e força o do hub (o freio
+de rede medida continua valendo). O tick periódico segue sendo a rede de
+segurança, não o caminho normal.
 
 **Escada de verdade:** uma lane que não alcança o par devolve `null` (não lista
 vazia) e isso conta como **falha** da lane. Sem essa distinção a lane de maior
@@ -562,6 +570,7 @@ Contrato do **bus universal** (instances/markers/eventos/messaging): ver
 | `GET /v1/apps` | Bearer | streams universais locais |
 | `GET`/`POST`/`DELETE /v1/apps/{app_id}/{atena_id}` | Bearer | snapshot LWW / tombstone |
 | `PUT`/`GET`/`HEAD`/`DELETE /v1/apps/{app_id}/{atena_id}/blobs/{nome}` | Bearer | arquivos do stream |
+| `POST /v1/streams/refresh` | Bearer | round de replicação imediato (pares + hub) |
 | `GET /v1/links` | Bearer | canais ranqueados + auditoria `→`/`←` |
 | `GET /v1/peers` | Bearer | peers mDNS |
 | `POST /v1/peer/probe` | Bearer | prova ida **e** volta (peer chama de volta) |
