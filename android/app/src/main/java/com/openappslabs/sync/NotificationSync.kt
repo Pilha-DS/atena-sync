@@ -62,6 +62,14 @@ class NotificationSync(
     private val log = LoggerFactory.getLogger(NotificationSync::class.java)
     private val cursors = HashMap<String, Long>()
 
+    /** Hub relay: the only lane when the peer is on another network. */
+    @Volatile
+    private var relay: RelayClipboard? = null
+
+    fun attachRelay(value: RelayClipboard) {
+        relay = value
+    }
+
     fun start() {
         if (!config.notificationsEnabled) return
         scope.launch {
@@ -75,6 +83,9 @@ class NotificationSync(
 
     fun publishToPeers(item: NotificationItemDto) {
         if (!config.notificationsEnabled) return
+        // Same rule as the clipboard: the relay copy leaves right away, so a
+        // peer on another network still gets the popup.
+        relay?.publishNotification(item)
         scope.launch {
             for (peer in peers.all()) {
                 val base = peer.baseUrl()
@@ -111,7 +122,9 @@ class NotificationSync(
             for (item in body.items) {
                 if (item.originDeviceId == ownId) continue
                 val recorded = notifications.publish(item).item
-                if (!recorded.applied && config.notificationsAutoApply) {
+                if (!recorded.applied && config.notificationsAutoApply &&
+                    notifications.isNewestRemote(recorded.itemId, ownId)
+                ) {
                     val applied = applier?.applyRemote(recorded) ?: false
                     if (applied) notifications.markApplied(recorded.itemId)
                 }

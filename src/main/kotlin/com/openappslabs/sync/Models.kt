@@ -408,6 +408,10 @@ object SyncStreams {
     const val AGENDA = "agenda"
     const val AGENDA_TIMERS = "agenda-timers"
     const val CLIPBOARD = "clipboard"
+
+    /** Per-peer cursors of the hub-relayed clipboard and notifications. */
+    const val CLIPBOARD_RELAY = "clipboard-relay"
+    const val NOTIFICATION_RELAY = "notification-relay"
 }
 
 @Serializable
@@ -512,6 +516,8 @@ data class ClipboardItemDto(
     val itemId: String = "",
     val kind: String = "text",
     val text: String = "",
+    /** Text too big for one relay frame travels as a blob; this is its id. */
+    val textRef: String = "",
     val blobId: String = "",
     val fileName: String = "",
     val mimeType: String = "text/plain",
@@ -637,4 +643,49 @@ data class StreamsRefreshResponse(
     val ok: Boolean = true,
     /** Streams the peer pass moved in this round. */
     val changed: Int = 0
+)
+
+// --- Clipboard and notifications over the hub relay -------------------------
+//
+// They ride the same relay inbox as the app streams, under their own frame
+// kinds, because the direct path needs the peer to be reachable and two
+// devices on different networks are not.
+
+/** One clipboard item (`clipitem`). */
+@Serializable
+data class RelayClipItemFrame(
+    val item: ClipboardItemDto = ClipboardItemDto()
+)
+
+/** A slice of an image or a file (`clipblob`); the item frame comes after it. */
+@Serializable
+data class RelayClipBlobFrame(
+    val blobId: String = "",
+    val offset: Long = 0L,
+    val total: Long = 0L,
+    /** Base64 of the slice, sized to fit one hub frame. */
+    val data: String = ""
+)
+
+/** One notification entry (`notifitem`). */
+@Serializable
+data class RelayNotifFrame(
+    val item: NotificationItemDto = NotificationItemDto()
+)
+
+/**
+ * Where the sender stopped, sent every [RelayClipboard.CATCHUP_INTERVAL_MS]
+ * so a lost frame is repaired and an offline peer catches up. The answer is
+ * not a reply frame: the peer pushes the items and payloads straight back.
+ *
+ * [haveItemIds] is the authority, not the cursor: clocks and gaps do not
+ * matter when the peer says exactly which items the replica already holds.
+ */
+@Serializable
+data class RelayCatchUpFrame(
+    val sinceClipboard: Long = 0L,
+    val sinceNotifications: Long = 0L,
+    val missingBlobs: List<String> = emptyList(),
+    val haveItemIds: List<String> = emptyList(),
+    val haveNotificationIds: List<String> = emptyList()
 )

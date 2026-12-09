@@ -68,6 +68,17 @@ class ClipboardSync(
     private val log = LoggerFactory.getLogger(ClipboardSync::class.java)
     private val cursors = HashMap<String, Long>()
 
+    /** Hub relay: the only lane when the peer is on another network. */
+    @Volatile
+    private var relay: RelayClipboard? = null
+
+    /** One warning per peer, not one per item, when the direct lane is down. */
+    private val warned = HashMap<String, Long>()
+
+    fun attachRelay(value: RelayClipboard) {
+        relay = value
+    }
+
     /** Falhas seguidas por item, para que um blob perdido não trave a fila. */
     private val blobFailures = HashMap<String, Int>()
 
@@ -85,6 +96,10 @@ class ClipboardSync(
     /** Pushes a freshly captured item to every known peer. */
     fun publishToPeers(item: ClipboardItemDto) {
         if (!config.clipboardEnabled) return
+        // The relay copy leaves right away: it is what makes the item cross
+        // when the peer is on another network, where the direct POST below
+        // can only fail.
+        relay?.publish(item)
         scope.launch {
             for (peer in peers.all()) {
                 val base = baseUrl(peer)
@@ -92,6 +107,7 @@ class ClipboardSync(
                     val stored = ensureBlob(peer, base, item)
                     if (stored == null) {
                         log.debug("peer {} refused blob for {}", peer.deviceId, item.itemId)
+                        noteDirectFailure(peer.deviceId, null)
                         continue
                     }
                     http.post("$base/v1/clipboard/publish") {
@@ -99,7 +115,10 @@ class ClipboardSync(
                         contentType(ContentType.Application.Json)
                         setBody(stored)
                     }
-                }.onFailure { log.debug("publish to {} failed: {}", peer.deviceId, it.message) }
+                }.onFailure {
+                    log.debug("publish to {} failed: {}", peer.deviceId, it.message)
+                    noteDirectFailure(peer.deviceId, it)
+                }
             }
         }
     }
@@ -116,8 +135,11 @@ class ClipboardSync(
                     parameter("since", since)
                     parameter("limit", 100)
                 }
-            }.getOrNull() ?: continue
-            if (response.status != HttpStatusCode.OK) continue
+            }.onFailure { noteDirectFailure(peer.deviceId, it) }.getOrNull() ?: continue
+            if (response.status != HttpStatusCode.OK) {
+                noteDirectFailure(peer.deviceId, null)
+                continue
+            }
             val body = runCatching { response.body<ClipboardItemsResponse>() }.getOrNull() ?: continue
 
             // O cursor só avança sobre o que foi realmente consumido: um item
@@ -143,7 +165,11 @@ class ClipboardSync(
                 val recorded = clipboard.publish(local).item
                 // With autoapply off the item still appears in the history;
                 // the user decides when it lands on the local clipboard.
-                if (!recorded.applied && config.clipboardAutoApply) {
+                // A pull brings a batch, so only its newest item is applied:
+                // replaying the whole history would overwrite the clipboard.
+                if (!recorded.applied && config.clipboardAutoApply &&
+                    clipboard.isNewestRemote(recorded.itemId, ownId)
+                ) {
                     val applied = applier?.applyRemote(recorded) ?: false
                     if (applied) clipboard.markApplied(recorded.itemId)
                 }
@@ -220,6 +246,25 @@ class ClipboardSync(
 
     private fun baseUrl(peer: DiscoveredPeer): String = peer.baseUrl()
 
+    /**
+     * The direct lane is the fast one, but it only works when the peer is
+     * reachable. Saying so once per peer turns a silent hole into a diagnosis:
+     * without it, a device on another network looks like it simply ignores the
+     * clipboard.
+     */
+    private fun noteDirectFailure(peerDeviceId: String, error: Throwable?) {
+        val now = System.currentTimeMillis()
+        val last = warned[peerDeviceId] ?: 0L
+        if (now - last < WARN_INTERVAL_MS) return
+        warned[peerDeviceId] = now
+        val reason = error?.message?.takeIf { it.isNotBlank() } ?: "no route"
+        if (relay == null) {
+            log.warn("clipboard: peer {} is unreachable ({}) and no hub is configured", peerDeviceId, reason)
+        } else {
+            log.info("clipboard: peer {} is unreachable ({}) — the relay carries it", peerDeviceId, reason)
+        }
+    }
+
     private fun io.ktor.client.request.HttpRequestBuilder.token() {
         header(HttpHeaders.Authorization, "Bearer ${database.authToken()}")
     }
@@ -230,6 +275,9 @@ class ClipboardSync(
 
         /** ~30s de tentativas antes de descartar um payload que não chega. */
         private const val MAX_BLOB_ATTEMPTS = 20
+
+        /** One warning per peer per five minutes is enough to be noticed. */
+        private const val WARN_INTERVAL_MS = 5 * 60 * 1000L
 
         private fun defaultClient(): HttpClient = HttpClient(CIO) {
             expectSuccess = false

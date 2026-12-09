@@ -206,6 +206,23 @@ class ClipboardService(
         ) { connection.readItem(it) }
     }
 
+    /**
+     * True when [itemId] is the most recent item that came from a peer.
+     *
+     * A catch-up delivers a batch, and applying every item of it would replay
+     * the history onto the local clipboard — the desktop watcher then sees each
+     * write and the phone's keyboard re-publishes each one as a brand new item.
+     * Only the newest item of the batch lands on the clipboard; the others stay
+     * in the history.
+     */
+    fun isNewestRemote(itemId: String, ownDeviceId: String): Boolean = database.read { connection ->
+        connection.query(
+            "SELECT item_id FROM clipboard_items WHERE origin_device_id <> ? " +
+                "ORDER BY sync_seq DESC LIMIT 1",
+            ownDeviceId
+        ) { it.getString(1) } == itemId
+    }
+
     fun find(itemId: String): ClipboardItemDto? = database.read { connection ->
         connection.query(
             """

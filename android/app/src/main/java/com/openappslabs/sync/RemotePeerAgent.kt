@@ -70,6 +70,21 @@ class RemotePeerAgent(
     private var lastSeq = 0L
     private var lastPresenceAt = 0L
 
+    /**
+     * Clipboard and notifications share this inbox: they are small frames that
+     * a peer without a route to us sends through the hub.
+     */
+    @Volatile
+    private var relay: RelayClipboard? = null
+
+    /** Wired after construction: the relay pushes through the client owned here. */
+    fun attachRelay(value: RelayClipboard) {
+        relay = value
+    }
+
+    /** The hub client, for the paths that push frames outside the tick. */
+    fun hubClient(): HubRendezvousClient? = client
+
     fun start() = reload()
 
     /** Rebuilds the hub client after the URL/token change. */
@@ -181,6 +196,7 @@ class RemotePeerAgent(
         var through = lastSeq
         for (frame in frames) {
             through = maxOf(through, frame.seq)
+            if (relay?.handle(frame) == true) continue
             if (frame.kind != "appreq") continue
             val request = runCatching {
                 json.decodeFromString(RelayAppRequest.serializer(), frame.payload)

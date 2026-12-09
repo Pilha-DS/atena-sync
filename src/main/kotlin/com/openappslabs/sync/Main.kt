@@ -287,6 +287,27 @@ fun main(args: Array<String>) {
     )
     remoteAgent.start()
 
+    // Clipboard and notifications over the relay: the direct lane needs the
+    // peer's address to answer, and two devices on different networks have no
+    // route to each other. The agent owns the hub client, so the relay is
+    // wired after it exists.
+    val relayClipboard = RelayClipboard(
+        database = database,
+        peers = peers,
+        clipboard = clipboardService,
+        notifications = notificationService,
+        blobs = blobStore,
+        clipboardApplier = clipboardWatcher,
+        notificationApplier = notificationWatcher,
+        config = config,
+        scope = scope,
+        hub = { remoteAgent.hubClient() }
+    )
+    remoteAgent.attachRelay(relayClipboard)
+    clipboardSync.attachRelay(relayClipboard)
+    notificationSync.attachRelay(relayClipboard)
+    relayClipboard.start()
+
     val mdns = if (config.disableMdns) {
         null
     } else {
@@ -363,6 +384,7 @@ fun main(args: Array<String>) {
         log.info("shutting down")
         orchestrator.stop()
         remoteAgent.stop()
+        relayClipboard.stop()
         clipboardWatcher.stop()
         notificationWatcher.stop()
         mdns?.close()

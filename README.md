@@ -31,7 +31,7 @@ protocolo, um único ponto de configuração. O contrato canônico está em
 | `ap_join` | on | Entramos no hotspot do outro aparelho |
 | `hub_wifi` | on | Hub quando a rede não é celular (legado + streams universais) |
 | `hub_cellular` | **off** | Hub em dados móveis (legado + streams universais) |
-| `p2p_remote` | on | Direto na internet via Hub (presença + rendezvous), com relay de fallback |
+| `p2p_remote` | on | Direto na internet via Hub (presença + rendezvous), com relay de fallback para streams, clipboard e notificações |
 | `wifi_direct` | off | Não implementado |
 | `bluetooth` | off | Não implementado |
 
@@ -160,6 +160,7 @@ do **celular para o PC**. Só exibe no desktop — sem dispensar/responder remot
 | --- | --- | --- |
 | celular → PC | `NotificationListenerService` captura o popup e publica | **Acesso a notificações** ligado no Android (aba Notificações do app) |
 | PC → celular | desligado por padrão; o PC não publica os popups dele | `ATENA_SYNC_NOTIFICATIONS_CAPTURE=1` religa a captura no desktop |
+| fora da LAN | vai pelo relay do hub, como o clipboard | hub configurado nos dois lados |
 
 | Item | Rota |
 | --- | --- |
@@ -226,6 +227,29 @@ sync. Sem `~/Downloads`, o arquivo fica em `<data_dir>/clipboard-out/`.
 
 O daemon **não inicia** o clipboard sem display (`WAYLAND_DISPLAY`/`DISPLAY`
 vazio): servidor headless continua subindo normalmente.
+
+### Redes diferentes (relay do hub)
+
+O caminho direto precisa que o par responda no endereço dele. PC e celular em
+redes diferentes — ou o celular em dados móveis — não têm rota entre si, e o
+clipboard passaria a não fazer nada. Nesse caso o item vai pelo **relay do hub**,
+o mesmo caminho que as notas já usam.
+
+| Peça | Detalhe |
+| --- | --- |
+| item | um frame `clipitem`; imagem/arquivo só a referência |
+| payload | frames `clipblob` de 128 KiB, enviados **antes** do item |
+| texto grande | acima de 256 KB o texto não cabe num frame: vai como blob (campo `textRef`) e o item chega vazio de texto até o payload |
+| envio | cada frame é tentado 3× antes de desistir; o que falha fica para o próximo `clipcatchup` |
+| reparo | a cada 15 s o par manda `clipcatchup` com os ids que já tem e os blobs que faltam; o outro empurra só o que falta |
+| teto por rodada | 4 itens e 120 pedaços, para não encher a fila do hub (500 frames) |
+| notificação | o mesmo caminho, em frames `notifitem` |
+
+Latência esperada fora da LAN: até o ciclo de presença do par — ~5 s em Wi-Fi,
+~30 s em dados móveis. Na mesma rede o caminho direto continua sendo o primeiro
+(bem mais rápido); o relay só entra quando ele falha. Sem hub configurado, o
+log avisa uma vez por par:
+`clipboard: peer … is unreachable (…) and no hub is configured`.
 
 ### Print do celular
 

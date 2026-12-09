@@ -156,6 +156,18 @@ class NotificationService(
         }
     }
 
+    /**
+     * True when [itemId] is the most recent item that came from a peer, so a
+     * batch pulled or relayed at once does not pop old notifications again.
+     */
+    fun isNewestRemote(itemId: String, ownDeviceId: String): Boolean = database.read { connection ->
+        connection.query(
+            "SELECT item_id FROM notification_items WHERE origin_device_id <> ? " +
+                "ORDER BY sync_seq DESC LIMIT 1",
+            ownDeviceId
+        ) { it.getString(1) } == itemId
+    }
+
     fun find(itemId: String): NotificationItemDto? = database.read { connection ->
         connection.query(
             """

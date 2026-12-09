@@ -51,6 +51,7 @@ class AndroidServer(private val context: Context) : AutoCloseable {
     private var clipboardSync: ClipboardSync? = null
     private var notificationService: NotificationService? = null
     private var notificationSync: NotificationSync? = null
+    private var relayClipboard: RelayClipboard? = null
     private var blobStore: BlobStore? = null
     private var screenshots: ScreenshotWatcher? = null
 
@@ -338,6 +339,28 @@ class AndroidServer(private val context: Context) : AutoCloseable {
         remoteAgent = agent
         agent.start()
 
+        // Clipboard and notifications over the relay: the direct lane needs the
+        // peer's address to answer, and two devices on different networks have
+        // no route to each other. The agent owns the hub client, so the relay
+        // is wired after it exists.
+        relayClipboard = RelayClipboard(
+            database = db,
+            peers = peerReg,
+            clipboard = clipboard,
+            notifications = notifService,
+            blobs = blobs,
+            clipboardApplier = applier,
+            notificationApplier = notifApplier,
+            config = config,
+            scope = scope,
+            hub = { agent.hubClient() }
+        ).also { relay ->
+            agent.attachRelay(relay)
+            sync.attachRelay(relay)
+            notifSync.attachRelay(relay)
+            relay.start()
+        }
+
         nsd = NsdDiscovery(
             context = context,
             deviceId = db.deviceId(),
@@ -418,6 +441,7 @@ class AndroidServer(private val context: Context) : AutoCloseable {
         screenshots?.close()
         orchestrator?.stop()
         remoteAgent?.stop()
+        relayClipboard?.stop()
         nsd?.close()
         lanPresence?.close()
         apPeers?.close()
