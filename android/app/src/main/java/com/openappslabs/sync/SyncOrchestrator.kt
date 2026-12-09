@@ -19,6 +19,7 @@ package com.openappslabs.sync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -64,6 +65,12 @@ class SyncOrchestrator(
     fun activity(): SyncActivity = activity
     private val log = LoggerFactory.getLogger(SyncOrchestrator::class.java)
     private val mutex = Mutex()
+    /**
+     * Local app writes wake one replication round right away. Conflated so a
+     * burst of writes (typing, scratchpad autosave) collapses into one round.
+     */
+    private val streamWake = Channel<Unit>(Channel.CONFLATED)
+    private var streamWakeJob: Job? = null
     /** Epoch ms of the last cellular hub round; enforces the 20 s gate. */
     @Volatile
     private var lastCellularHubAt = 0L
@@ -97,11 +104,19 @@ class SyncOrchestrator(
                 delay(LAN_PERIOD_MS)
             }
         }
+        streamWakeJob = scope.launch(Dispatchers.IO) {
+            for (ignored in streamWake) {
+                runCatching { replicateStreams() }
+                    .onFailure { log.debug("stream converge after local write failed: {}", it.message) }
+            }
+        }
     }
 
     fun stop() {
         loopJob?.cancel()
         loopJob = null
+        streamWakeJob?.cancel()
+        streamWakeJob = null
     }
 
     fun refreshHubLink() {
@@ -238,6 +253,25 @@ class SyncOrchestrator(
     }
 
     suspend fun converge() = mutex.withLock { convergeLocked() }
+
+    /**
+     * Universal streams: a local app write wakes one immediate replication
+     * round. Without it the snapshot only leaves on the periodic tick
+     * ([LAN_PERIOD_MS]), so a manual sync in the app looks like it did nothing
+     * until the daemon's own time comes around.
+     */
+    fun requestStreamConverge() {
+        streamWake.trySend(Unit)
+    }
+
+    /** Peer pass first; the hub pass keeps its own spacing gate. */
+    private suspend fun replicateStreams() = mutex.withLock {
+        val peerChanged = runCatching { appReplication?.converge() }
+            .onFailure { log.debug("app replication failed: {}", it.message) }
+            .getOrNull() ?: 0
+        runCatching { convergeHubApps(peerChanged) }
+            .onFailure { log.debug("hub app replication failed: {}", it.message) }
+    }
 
     private suspend fun convergeLocked() {
         refreshHubLink()

@@ -110,8 +110,8 @@ fun Application.configureSyncApi(
         val store = appStore
         val universalBlobs = blobStore
         if (store != null && universalBlobs != null) {
-            appStreamsRoutes("/v1/apps", database, store, universalBlobs, config, clipboard, orchestrator.activity())
-            appStreamsRoutes("/api/v1/apps", database, store, universalBlobs, config, clipboard, orchestrator.activity())
+            appStreamsRoutes("/v1/apps", database, store, universalBlobs, config, clipboard, orchestrator.activity(), orchestrator::requestStreamConverge)
+            appStreamsRoutes("/api/v1/apps", database, store, universalBlobs, config, clipboard, orchestrator.activity(), orchestrator::requestStreamConverge)
         }
 
         get("/v1/status") {

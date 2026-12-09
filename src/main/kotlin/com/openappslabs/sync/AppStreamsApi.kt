@@ -55,7 +55,9 @@ fun Route.appStreamsRoutes(
     blobs: BlobStore,
     config: Config,
     clipboard: ClipboardService?,
-    activity: SyncActivity? = null
+    activity: SyncActivity? = null,
+    /** Called after a local write so the daemon replicates it to peers now. */
+    onLocalWrite: (() -> Unit)? = null
 ) {
     route(prefix) {
 
@@ -99,6 +101,7 @@ fun Route.appStreamsRoutes(
             when (val result = store.push(appId, atenaId, body)) {
                 is PushOutcome.Applied -> {
                     recorded(activity, appId, atenaId, pushed = 1, pulled = 0)
+                    onLocalWrite?.invoke()
                     call.respond(result.stream)
                 }
                 is PushOutcome.Ignored -> {
@@ -128,6 +131,7 @@ fun Route.appStreamsRoutes(
                 return@delete
             }
             recorded(activity, appId, atenaId, pushed = 1, pulled = 0)
+            onLocalWrite?.invoke()
             call.respond(removed)
         }
 
