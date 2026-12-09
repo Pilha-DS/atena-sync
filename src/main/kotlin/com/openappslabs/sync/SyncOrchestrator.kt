@@ -266,25 +266,23 @@ class SyncOrchestrator(
         streamWake.trySend(Unit)
     }
 
-    /** Peer pass first; the hub pass keeps its own spacing gate. */
-    private suspend fun replicateStreams() = mutex.withLock {
-        val peerChanged = runCatching { appReplication?.converge() }
-            .onFailure { log.debug("app replication failed: {}", it.message) }
-            .getOrNull() ?: 0
-        runCatching { convergeHubApps(peerChanged) }
-            .onFailure { log.debug("hub app replication failed: {}", it.message) }
+    /**
+     * Explicit "sync now" from an app on this machine: one streams round right
+     * away, hub pass included, instead of waiting for the daemon's own tick.
+     * Returns the streams the peer pass moved.
+     */
+    suspend fun convergeStreamsNow(): Int =
+        mutex.withLock { convergeStreamsLocked(forceHub = true) }
+
+    /** Local app write: peer pass now, hub pass when its spacing allows. */
+    private suspend fun replicateStreams() {
+        mutex.withLock { convergeStreamsLocked(forceHub = false) }
     }
 
     private suspend fun convergeLocked() {
         refreshHubLink()
-        // Universal streams have their own loop and their own transports. The
-        // peer pass runs every cycle; the hub pass is a fallback for what the
-        // local lanes could not deliver.
-        val peerChanged = runCatching { appReplication?.converge() }
-            .onFailure { log.debug("app replication failed: {}", it.message) }
-            .getOrNull() ?: 0
-        runCatching { convergeHubApps(peerChanged) }
-            .onFailure { log.debug("hub app replication failed: {}", it.message) }
+        // Universal streams have their own loop and their own transports.
+        convergeStreamsLocked(forceHub = false)
         // Heavy content only leaves on an unmetered route; the row stays in
         // the outbox otherwise and the next round tries again.
         runCatching { heavyQueue?.drain() }
@@ -306,24 +304,34 @@ class SyncOrchestrator(
     }
 
     /**
-     * The hub only sees what the local lanes could not deliver.
+     * Universal streams: peer pass first, then the hub for what the local
+     * lanes could not deliver.
      *
-     * A round runs when the peer pass changed nothing (otherwise the peer
-     * already has the snapshot), the hub is configured, and enough time has
-     * passed since the last round. The hub is one account-wide replica: the
-     * same convergence — LWW by `updatedAt`, tie-break by `originDeviceId` —
-     * applies, so a device that comes home merges with the LAN winner instead
-     * of raising a second clock.
+     * The hub round runs when the peer pass changed nothing (otherwise the
+     * peer already has the snapshot), the hub is configured, and — unless the
+     * caller forces it — enough time has passed since the last round. The hub
+     * is one account-wide replica: the same convergence — LWW by `updatedAt`,
+     * tie-break by `originDeviceId` — applies, so a device that comes home
+     * merges with the LAN winner instead of raising a second clock.
+     *
+     * @return streams changed by the peer pass.
      */
-    private suspend fun convergeHubApps(peerChanged: Int) {
-        val replication = hubAppReplication ?: return
-        if (peerChanged > 0) return
+    private suspend fun convergeStreamsLocked(forceHub: Boolean): Int {
+        val peerChanged = runCatching { appReplication?.converge() }
+            .onFailure { log.debug("app replication failed: {}", it.message) }
+            .getOrNull() ?: 0
+        val replication = hubAppReplication ?: return peerChanged
+        if (peerChanged > 0) return peerChanged
+        // A forced round still respects the metered guard: the user asked for
+        // a sync, not for a transfer on their mobile data.
+        if (gate?.canRunHub() == false) return peerChanged
         val now = System.currentTimeMillis()
-        if (now - lastHubAppRoundAt < hubAppIntervalMs) return
-        if (gate?.canRunHub() == false) return
+        if (!forceHub && now - lastHubAppRoundAt < hubAppIntervalMs) return peerChanged
         lastHubAppRoundAt = now
         gate?.markHubRound()
-        replication.converge()
+        runCatching { replication.converge() }
+            .onFailure { log.debug("hub app replication failed: {}", it.message) }
+        return peerChanged
     }
 
     private suspend fun syncAllStreamsWithLocal(link: LinkCandidate): Boolean {

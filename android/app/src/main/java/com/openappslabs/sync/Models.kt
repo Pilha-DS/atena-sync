@@ -532,3 +532,11 @@ data class BlobUploadResponse(
     val sizeBytes: Long = 0L
 )
 
+/** Answer of `POST /v1/streams/refresh`: what the app got from one forced round. */
+@Serializable
+data class StreamsRefreshResponse(
+    val ok: Boolean = true,
+    /** Streams the peer pass moved in this round. */
+    val changed: Int = 0
+)
+

@@ -114,6 +114,16 @@ fun Application.configureSyncApi(
             appStreamsRoutes("/api/v1/apps", database, store, universalBlobs, config, clipboard, orchestrator.activity(), orchestrator::requestStreamConverge)
         }
 
+        // "Sync now" of an app on this machine: run one streams round on the
+        // spot, hub pass included, instead of waiting for the daemon's tick.
+        // The daemon replicates on its own; without this the button only moves
+        // data between the app and the daemon.
+        post("/v1/streams/refresh") {
+            if (!authorize(call, database)) return@post
+            val changed = orchestrator.convergeStreamsNow()
+            call.respond(StreamsRefreshResponse(changed = changed))
+        }
+
         get("/v1/status") {
             val onLoopback = call.request.local.remoteHost in LOOPBACK_HOSTS
             if (!onLoopback && !authorize(call, database)) return@get
