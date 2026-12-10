@@ -281,6 +281,56 @@ normal.
 O painel **Clipboard** da GUI tem um botão de pausa global — pause antes de
 copiar uma senha.
 
+## Comandos do Jarvis (servidor → PC)
+
+O daemon também é o executor do Jarvis quando ele roda **só no servidor**. Não
+existe VPN nem porta aberta: o servidor deixa um frame assinado na fila de relay
+do hub (`<deviceId>.relay`), o daemon lê no ciclo normal de poll e responde em
+`<replyTo>.relay`. O contrato completo está em [`CONTRACT.md`](CONTRACT.md).
+
+O que autoriza não é o token do hub — é a assinatura Ed25519. Sem
+`~/.config/atena-sync/commands.pub` (ou com assinatura inválida, `ts` fora de
+240 s, `id` repetido, ação desconhecida) o frame é descartado e nada roda.
+
+**Ações hoje:** `status` (hostname, SO, uptime, memória, disco, IP da LAN) e
+`notify` (notificação no desktop). A lista é fechada de propósito — cada ação
+nova é uma decisão explícita, não um shell genérico.
+
+```bash
+# chave pública gerada no servidor, copiada para cá
+install -Dm644 commands.pub ~/.config/atena-sync/commands.pub
+
+# conferir se o daemon carregou o canal (log em debug)
+journalctl --user -u atena-sync -f | grep -i "relay commands"
+```
+
+Sem a chave, o log diz `relay commands idle: no public key at …` — o canal fica
+inerte, o resto do sync continua.
+
+**Latência.** O daemon mantém um **WebSocket aberto** com o hub
+(`/api/v1/relayws`) e é acordado assim que um frame entra na fila. O tempo de
+resposta de um `status`/`notify` vira o ida-e-volta até o hub, sem espera de
+ciclo — no loopback, 82 ms contra 587 ms no modo poll.
+
+O poll não desaparece: ele continua como rede de segurança. Enquanto o socket
+está aberto o intervalo sobe para 30 s (só para o caso de o hub não ter
+entregado a ninguém); se o socket cai, ele volta para o intervalo normal
+(`ATENA_SYNC_INBOX_POLL_MS`, padrão **1 s**, piso 250) e o daemon reconecta com
+backoff de 500 ms a 30 s. A fila no hub é a fonte da verdade — um frame nunca se
+perde por o socket cair: o hub escreve na fila antes de empurrar, e a reconexão
+recebe o acumulado.
+
+Fora do Wi-Fi (celular ou rede medida) o socket não abre: manter a conexão viva
+gastaria a bateria para frames que o canal já não busca. `ATENA_SYNC_INBOX_WS=0`
+desliga o socket e deixa só o poll.
+
+Um hub antigo, sem a rota do socket, responde 404 no handshake; o daemon registra
+`inbox socket down` e continua no poll exatamente como antes.
+
+**Efeito colateral:** um `notify` que chega do servidor é uma notificação
+normal do desktop; se a captura estiver ligada (`ATENA_SYNC_NOTIFICATIONS_CAPTURE`),
+o daemon **não** a republica para o celular — a origem é o próprio bridge.
+
 ## Requisitos
 
 Só o **JDK 21** é obrigatório para o sync em si. O resto é para o AP privado,
@@ -705,6 +755,10 @@ vez de passar despercebido. A GUI e o app mostram `→`/`←` por dispositivo.
 | `ATENA_SYNC_CLIPBOARD_HISTORY` | `200` | itens mantidos no SQLite |
 | `ATENA_SYNC_CLIPBOARD_AUTOAPPLY` | `1` | escrever no clipboard local o que chega do par |
 | `ATENA_AP_COUNTRY` | `BR` | `country_code` do hostapd (AP privado) |
+| `ATENA_SYNC_COMMANDS` | `1` | liga/desliga os comandos assinados do Jarvis; `0` desliga |
+| `ATENA_SYNC_COMMANDS_PUBKEY` | `~/.config/atena-sync/commands.pub` | chave pública Ed25519 que autoriza os comandos |
+| `ATENA_SYNC_INBOX_POLL_MS` | `1000` | de quanto em quanto tempo a fila de relay é consultada quando o socket está fora (piso 250) |
+| `ATENA_SYNC_INBOX_WS` | `1` | mantém um WebSocket aberto para ser acordado pelo hub; `0` deixa só o poll |
 
 ## Android
 

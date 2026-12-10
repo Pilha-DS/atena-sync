@@ -21,10 +21,13 @@ import com.openappslabs.atena.sdk.hub.HubRendezvousClient
 import com.openappslabs.atena.sdk.model.PresenceRequest
 import com.openappslabs.atena.sdk.model.RelayAppRequest
 import com.openappslabs.atena.sdk.model.RelayAppResponse
+import com.openappslabs.atena.sdk.model.RelayFrameDto
 import com.openappslabs.atena.sdk.selection.TransportMethod
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -51,7 +54,14 @@ class RemotePeerAgent(
     private val gate: SyncGate,
     private val scope: CoroutineScope,
     private val deviceName: String,
-    private val identity: () -> AgentIdentity
+    private val identity: () -> AgentIdentity,
+    /**
+     * Inbox poll interval. This *is* the latency of a signed command: the
+     * server cannot wake the daemon, so the frame waits for the next poll.
+     */
+    private val inboxPollMs: Long = DEFAULT_INBOX_POLL_MS,
+    /** Keep a socket open instead of waiting for the poll; see [Config]. */
+    private val inboxWebSocket: Boolean = true
 ) {
     data class AgentIdentity(
         val lanHost: String = "",
@@ -65,8 +75,25 @@ class RemotePeerAgent(
     @Volatile
     private var job: Job? = null
     @Volatile
+    private var listener: Job? = null
+    @Volatile
     private var client: HubRendezvousClient? = null
 
+    /**
+     * True while the hub holds our inbox socket. The poll slows down to a
+     * safety net when this is set, and goes back to [inboxPollMs] when it is not.
+     */
+    @Volatile
+    private var live = false
+
+    /**
+     * Failures since the last successful handshake. Only the first one is
+     * logged at info: a hub that has no socket route yet (404) or a machine
+     * that is away would otherwise write a line every backoff tick.
+     */
+    private var socketFailures = 0
+
+    @Volatile
     private var lastSeq = 0L
     private var lastPresenceAt = 0L
 
@@ -77,9 +104,18 @@ class RemotePeerAgent(
     @Volatile
     private var relay: RelayClipboard? = null
 
+    /** Wired after construction: commands from the Jarvis server land here. */
+    @Volatile
+    private var commands: RelayCommands? = null
+
     /** Wired after construction: the relay pushes through the client owned here. */
     fun attachRelay(value: RelayClipboard) {
         relay = value
+    }
+
+    /** Wired after construction: signed commands addressed to this PC. */
+    fun attachCommands(value: RelayCommands) {
+        commands = value
     }
 
     /** The hub client, for the paths that push frames outside the tick. */
@@ -90,6 +126,9 @@ class RemotePeerAgent(
     /** Rebuilds the hub client after the URL/token change. */
     fun reload() {
         job?.cancel()
+        listener?.cancel()
+        listener = null
+        live = false
         if (!hubConfigured()) {
             client?.close()
             client = null
@@ -99,17 +138,85 @@ class RemotePeerAgent(
         val url = database.hubUrl().orEmpty()
         val token = database.hubToken().orEmpty()
         client = HubRendezvousClient(baseUrl = url, token = { token })
+        if (inboxWebSocket) {
+            listener = scope.launch(Dispatchers.IO) { listenLoop() }
+        }
         job = scope.launch(Dispatchers.IO) {
             while (isActive) {
+                val startedAt = System.currentTimeMillis()
                 runCatching { tick() }.onFailure { log.debug("remote agent: {}", it.message) }
-                delay(if (gate.facts().isCellularOnly) CELLULAR_PERIOD_MS else PERIOD_MS)
+                // A metered route does no work in `tick`, so waiting the fast
+                // interval there would only spin. Keep the slow one.
+                val facts = gate.facts()
+                // With the socket open, the poll is only there in case the hub
+                // delivered to nobody; it is no longer the latency of a command.
+                val period = when {
+                    facts.cellular || facts.metered -> CELLULAR_PERIOD_MS
+                    live -> SAFETY_POLL_MS
+                    else -> inboxPollMs
+                }
+                // Subtract the round trip so the *start* of each poll is spaced
+                // by the interval, instead of interval + request time.
+                val spent = System.currentTimeMillis() - startedAt
+                delay((period - spent).coerceAtLeast(0L))
             }
         }
+    }
+
+    /**
+     * Keeps the inbox socket up for as long as the hub is configured.
+     *
+     * The queue is the source of truth, so every failure here is only a delay:
+     * the reconnect passes the last acked seq and the hub replays what arrived
+     * while the socket was down.
+     */
+    private suspend fun listenLoop() {
+        var backoff = RECONNECT_MIN_MS
+        while (currentCoroutineContext().isActive) {
+            val hub = client ?: return
+            // On a metered route the socket would hold the radio awake for
+            // frames the poll is already forbidden to fetch.
+            val facts = gate.facts()
+            if (facts.cellular || facts.metered) {
+                delay(CELLULAR_PERIOD_MS)
+                continue
+            }
+            try {
+                hub.listen(
+                    deviceId = "${database.deviceId()}.relay",
+                    sinceSeq = lastSeq,
+                    onOpen = {
+                        live = true
+                        socketFailures = 0
+                        backoff = RECONNECT_MIN_MS
+                        log.info("inbox socket up")
+                    },
+                    onFrames = { frames -> handleFrames(hub, frames) }
+                )
+                live = false
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                live = false
+                if (socketFailures++ == 0) {
+                    log.info("inbox socket down, falling back to the poll: {}", failure.message)
+                } else {
+                    log.debug("inbox socket: {}", failure.message)
+                }
+            }
+            if (!currentCoroutineContext().isActive) break
+            delay(backoff)
+            backoff = (backoff * 2).coerceAtMost(RECONNECT_MAX_MS)
+        }
+        live = false
     }
 
     fun stop() {
         job?.cancel()
         job = null
+        listener?.cancel()
+        listener = null
+        live = false
         client?.close()
         client = null
     }
@@ -193,16 +300,24 @@ class RemotePeerAgent(
     }
 
     private suspend fun drainInbox(hub: HubRendezvousClient) {
+        val frames = hub.frames("${database.deviceId()}.relay", lastSeq)
+        if (frames.isNotEmpty()) handleFrames(hub, frames)
+    }
+
+    /**
+     * Runs the frames and acks them. Shared by the poll and the socket so a
+     * frame is handled exactly once, whichever path delivered it.
+     */
+    private suspend fun handleFrames(hub: HubRendezvousClient, frames: List<RelayFrameDto>) {
         val self = database.deviceId()
         val inbox = "$self.relay"
-        val frames = hub.frames(inbox, lastSeq)
-        if (frames.isEmpty()) return
         val localBase = "http://127.0.0.1:${identity().lanPort}"
         val token = database.authToken()
         var through = lastSeq
         for (frame in frames) {
             through = maxOf(through, frame.seq)
             if (relay?.handle(frame) == true) continue
+            if (commands?.handle(frame) == true) continue
             if (frame.kind != "appreq") continue
             val request = runCatching {
                 json.decodeFromString(RelayAppRequest.serializer(), frame.payload)
@@ -267,11 +382,15 @@ class RemotePeerAgent(
     private fun remoteId(deviceId: String) = "remote:$deviceId"
 
     private companion object {
-        const val PERIOD_MS = 5_000L
         /** On mobile data the inbox is polled less often, and presence too. */
         const val CELLULAR_PERIOD_MS = 30_000L
         const val PRESENCE_MS = 60_000L
         const val PRESENCE_CELLULAR_MS = 180_000L
         const val PRESENCE_TTL_SECONDS = 180
+
+        /** Slow poll kept while the socket is up, only as a safety net. */
+        const val SAFETY_POLL_MS = 30_000L
+        const val RECONNECT_MIN_MS = 500L
+        const val RECONNECT_MAX_MS = 30_000L
     }
 }

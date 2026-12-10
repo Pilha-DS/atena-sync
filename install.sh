@@ -117,6 +117,15 @@ check_env() {
     fi
 
     echo
+    echo "==> Comandos do Jarvis (opcional)"
+    local pubkey="${ATENA_SYNC_COMMANDS_PUBKEY:-$APP_CONFIG_DIR/commands.pub}"
+    if [[ -f "$pubkey" ]]; then
+        echo "  ok    chave pública: $pubkey"
+    else
+        echo "  ausente $pubkey (copie do atena-mcp: atena-mcp --gen-keys)"
+    fi
+
+    echo
     if (( fail == 0 )); then
         echo "Ambiente OK."
     else

@@ -41,6 +41,15 @@ import java.util.UUID
  *  - `ATENA_SYNC_NOTIFICATIONS`  `0` disables notification mirroring (default 1)
  *  - `ATENA_SYNC_NOTIFICATIONS_CAPTURE` `1` publishes this desktop's popups too
  *                                       (default 0: only phone → PC in this build)
+ *  - `ATENA_SYNC_COMMANDS`       `0` disables relay commands (default 1, but inert
+ *                                until a public key exists — see below)
+ *  - `ATENA_SYNC_COMMANDS_PUBKEY` Ed25519 public key that signs relay commands;
+ *                                defaults to `~/.config/atena-sync/commands.pub`
+ *  - `ATENA_SYNC_INBOX_POLL_MS`  how often the relay inbox is polled, in ms
+ *                                (default 1000; the round trip is one poll)
+ *  - `ATENA_SYNC_INBOX_WS`       `0` disables the live inbox socket, leaving only
+ *                                the poll (default 1: the daemon keeps a
+ *                                WebSocket open and is woken by the hub)
  */
 data class Config(
     val loopbackPort: Int,
@@ -73,7 +82,36 @@ data class Config(
      * hub while old clients exist. The universal app streams have their own
      * hub lane and do not depend on this flag.
      */
-    val legacyHub: Boolean = true
+    val legacyHub: Boolean = true,
+    /**
+     * Accept signed commands from the Jarvis server over the hub relay.
+     *
+     * On by default because the switch that matters is the public key: with no
+     * `commandsPubKeyFile` on disk nothing verifies, so the feature is inert
+     * until the operator copies `commands.pub` here. A frame that fails the
+     * signature is dropped, never executed.
+     */
+    val commandsEnabled: Boolean = true,
+    val commandsPubKeyFile: Path = defaultCommandsPubKeyFile(),
+    /**
+     * How often the relay inbox is polled, in milliseconds.
+     *
+     * This is the whole latency of a signed command: the server leaves the
+     * frame in the queue and nothing wakes the daemon, so the answer arrives
+     * on the next poll. 1 s is the "it feels immediate" setting for voice; it
+     * costs one GET per second per device against the hub, which is why it is
+     * configurable instead of hardcoded.
+     */
+    val inboxPollMs: Long = DEFAULT_INBOX_POLL_MS,
+    /**
+     * Keep a WebSocket open for the inbox instead of waiting for the next poll.
+     *
+     * The hub answers on the same socket, so a command that used to wait up to
+     * [inboxPollMs] arrives in one round trip. The poll stays as the fallback:
+     * when the socket drops the daemon is exactly where it was before, and it
+     * reconnects with backoff.
+     */
+    val inboxWebSocket: Boolean = true
 ) {
     val databaseFile: Path get() = dataDir.resolve("atena-sync.db")
 
@@ -112,13 +150,43 @@ data class Config(
                 notificationsCapture = value("ATENA_SYNC_NOTIFICATIONS_CAPTURE") in setOf("1", "true", "yes"),
                 maxSnapshotBytes = (value("ATENA_MAX_SNAPSHOT_KB")?.toLongOrNull() ?: 8192L) * 1024L,
                 maxBlobBytes = (value("ATENA_MAX_BLOB_MB")?.toLongOrNull() ?: 256L) * 1024L * 1024L,
-                legacyHub = value("ATENA_SYNC_LEGACY_HUB") !in setOf("0", "false", "no")
+                legacyHub = value("ATENA_SYNC_LEGACY_HUB") !in setOf("0", "false", "no"),
+                commandsEnabled = value("ATENA_SYNC_COMMANDS") !in setOf("0", "false", "no"),
+                commandsPubKeyFile = value("ATENA_SYNC_COMMANDS_PUBKEY")
+                    ?.let { Paths.get(it) }
+                    ?: defaultCommandsPubKeyFile(),
+                // Floor of 250 ms: below that the poll is pure busy-wait and
+                // the hub sees more requests than the link can carry.
+                inboxPollMs = value("ATENA_SYNC_INBOX_POLL_MS")?.toLongOrNull()
+                    ?.coerceAtLeast(MIN_INBOX_POLL_MS)
+                    ?: DEFAULT_INBOX_POLL_MS,
+                inboxWebSocket = value("ATENA_SYNC_INBOX_WS") !in setOf("0", "false", "no")
             )
+        }
+
+        /**
+         * `$XDG_CONFIG_HOME/atena-sync/commands.pub`, next to the other user
+         * configuration and deliberately outside the data dir: it is trust
+         * material, not state.
+         */        fun defaultCommandsPubKeyFile(): Path {
+            val xdg = System.getenv("XDG_CONFIG_HOME")?.trim()?.takeIf { it.isNotEmpty() }
+            val base = if (xdg != null) {
+                Paths.get(xdg)
+            } else {
+                Paths.get(System.getProperty("user.home"), ".config")
+            }
+            return base.resolve("atena-sync").resolve("commands.pub")
         }
     }
 }
 
 internal fun newToken(): String = UUID.randomUUID().toString().replace("-", "")
+
+/** Default inbox poll: the answer to a signed command lands within this window. */
+const val DEFAULT_INBOX_POLL_MS = 1_000L
+
+/** Anything faster is busy-wait: no frame ever waits less than a link round trip. */
+const val MIN_INBOX_POLL_MS = 250L
 
 internal fun normalizeHubUrl(raw: String): String {
     val trimmed = raw.trim().trimEnd('/')
