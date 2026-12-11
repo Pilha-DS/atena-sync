@@ -159,6 +159,15 @@ próxima da escada assume.
 **Limites:** `ATENA_MAX_SNAPSHOT_KB` (padrão 8192) por snapshot e
 `ATENA_MAX_BLOB_MB` (padrão 256) por arquivo. Binário grande vai por blob.
 
+**Importação do canal legado:** a réplica antiga (`agenda_events` e
+`agenda_timers`, escritas pelo `/api/v1/tools/agenda/sync`) deixou de ser lida
+quando os apps passaram a publicar o snapshot eles mesmos, então um evento que
+só existia lá nunca chegava a outro aparelho. Na primeira subida o daemon funde
+essas linhas — menos as que têm lápide — no snapshot de
+`com.openappslabs.agenda/events` e `…/timers`, e grava
+`legacy_agenda_stream_import` em `meta` para não repetir. Se a fusão falhar a
+flag não é gravada e a próxima subida tenta de novo.
+
 ## Notificações (celular → PC)
 
 Espelha o conteúdo completo das notificações do sistema (WhatsApp, e-mail, etc.)

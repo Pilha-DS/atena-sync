@@ -267,6 +267,9 @@ fun main(args: Array<String>) {
         heavyQueue = heavyQueue,
         legacyHub = config.legacyHub
     )
+    // The legacy relay replica is not read by the stream path, so a row that
+    // only lives there must enter the stream before the peers converge.
+    LegacyAgendaImport(database, appStreamStore).runOnce()
     orchestrator.start()
 
     // Presence + relay inbox: the daemon's half of remote P2P.
