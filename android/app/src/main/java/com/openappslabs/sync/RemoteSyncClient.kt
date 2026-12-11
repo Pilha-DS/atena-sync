@@ -56,6 +56,21 @@ class RemoteSyncClient {
         }
     }
 
+    /**
+     * Reachability only: any answer below 5xx proves the server is up, so a
+     * hub that does not implement `/health` is not mistaken for a dead one.
+     * Used to keep a dead hub out of the sync mutex.
+     */
+    suspend fun reachable(baseUrl: String, timeoutMs: Long = 2_000L): Boolean = runCatching {
+        val response = http.get("${baseUrl.trimEnd('/')}/health") {
+            timeout {
+                connectTimeoutMillis = 1_000
+                requestTimeoutMillis = timeoutMs
+            }
+        }
+        response.status.value < 500
+    }.getOrDefault(false)
+
     suspend fun ping(baseUrl: String, token: String = ""): Boolean {
         return runCatching {
             val response = http.get("${baseUrl.trimEnd('/')}/api/v1/ping") {
@@ -308,8 +323,14 @@ class RemoteSyncClient {
         const val PATH_APPS = "/v1/apps"
         /** The hub serves the same contract under its versioned prefix. */
         const val PATH_HUB_APPS = "/api/v1/apps"
-        const val TIMEOUT_LAN_MS = 3_000L
-        const val TIMEOUT_HUB_MS = 15_000L
+        const val TIMEOUT_LAN_MS = 8_000L
+        /**
+         * Budget of one hub hop that runs inside the sync mutex. The hub is one
+         * server on the internet: letting a hop use the full 15 s froze every
+         * LAN and app request behind it while the server was down.
+         */
+        const val TIMEOUT_HUB_HOP_MS = 4_000L
+        const val TIMEOUT_HUB_MS = 10_000L
     }
 }
 

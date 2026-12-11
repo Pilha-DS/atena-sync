@@ -83,6 +83,19 @@ class SyncOrchestrator(
     private var lastHubAppRoundAt = 0L
 
     /**
+     * Whether the hub was reachable the last time it was checked, and until
+     * when it stays out of the ladder. The hub is one internet server and its
+     * hops run inside the sync mutex: while it is down, every LAN and app
+     * request queues behind a hop that cannot finish. The probe runs outside
+     * the mutex and closes the gate for [HUB_GATE_COOLDOWN_MS] on failure.
+     */
+    @Volatile
+    private var hubChecked = false
+
+    @Volatile
+    private var hubClosedUntil = 0L
+
+    /**
      * Approximate wire size of a payload, used for the direction audit. Text
      * streams are small; a future blob transport must measure bytes in the
      * client instead of re-serialising here.
@@ -93,11 +106,17 @@ class SyncOrchestrator(
     fun start() {
         refreshHubLink()
         loopJob = scope.launch(Dispatchers.IO) {
+            // The hub is checked before the first round: a dead server must
+            // never be discovered by the request path, which holds the mutex.
+            runCatching { probeHub() }
+                .onFailure { log.debug("hub probe failed: {}", it.message) }
             while (isActive) {
                 runCatching { lanPresence?.refresh() }
                     .onFailure { log.debug("lan presence refresh failed: {}", it.message) }
                 runCatching { apPeers?.refresh() }
                     .onFailure { log.debug("AP peer refresh failed: {}", it.message) }
+                runCatching { probeHub() }
+                    .onFailure { log.debug("hub probe failed: {}", it.message) }
                 runCatching { converge() }
                     .onFailure { log.debug("periodic converge failed: {}", it.message) }
                 peers.prune(olderThanMs = 180_000L).forEach { peerId ->
@@ -257,6 +276,43 @@ class SyncOrchestrator(
     suspend fun converge() = mutex.withLock { convergeLocked() }
 
     /**
+     * True while a hub hop may run. Cheap enough to call from any path; the
+     * gate stays closed until the first probe and after a failed one.
+     */
+    fun hubOpen(): Boolean =
+        hubChecked && System.currentTimeMillis() >= hubClosedUntil
+
+    /**
+     * Reachability check for the hub. Runs outside the sync mutex, so a dead
+     * server costs one short HTTP timeout instead of a full hop per stream.
+     * While the gate is closed the check is skipped and nothing probes the
+     * server before the cooldown expires.
+     *
+     * @return true when the hub answered and its lanes may be used.
+     */
+    suspend fun probeHub(): Boolean {
+        val url = database.hubUrl()
+        val token = database.hubToken()
+        if (url.isNullOrBlank() || token.isNullOrBlank()) return false
+        if (hubChecked && System.currentTimeMillis() < hubClosedUntil) return false
+        val reachable = remote.reachable(url)
+        if (reachable) {
+            hubChecked = true
+            hubClosedUntil = 0L
+            return true
+        }
+        closeHubGate()
+        log.debug("hub {} unreachable; internet lanes paused for {}s", url, HUB_GATE_COOLDOWN_MS / 1_000)
+        return false
+    }
+
+    /** Keeps the next rounds off the internet lane after a failed hub hop. */
+    private fun closeHubGate() {
+        hubChecked = true
+        hubClosedUntil = System.currentTimeMillis() + HUB_GATE_COOLDOWN_MS
+    }
+
+    /**
      * Universal streams: a local app write wakes one immediate replication
      * round. Without it the snapshot only leaves on the periodic tick
      * ([LAN_PERIOD_MS]), so a manual sync in the app looks like it did nothing
@@ -290,6 +346,9 @@ class SyncOrchestrator(
         var attempts = 0
         for (link in connections.ranked(SyncOperation.JOTTER_TEXT)) {
             if (attempts++ >= MAX_ATTEMPTS_PER_TICK) break
+            val hubLane = link.kind == LinkKind.HUB_WIFI || link.kind == LinkKind.HUB_CELLULAR
+            // A closed gate means the server did not answer the last probe.
+            if (hubLane && !hubOpen()) continue
             // Hub over cellular: one round per interval, only with pending data.
             if (link.kind == LinkKind.HUB_CELLULAR && gate?.canRunHub() == false) continue
             if (link.kind == LinkKind.HUB_CELLULAR) gate?.markHubRound()
@@ -300,6 +359,9 @@ class SyncOrchestrator(
                 LinkKind.WIFI_DIRECT, LinkKind.BLUETOOTH -> false
             }
             if (ok) return
+            // Both hub lanes reach the same server: one failed hop is enough
+            // to take the internet lane out until the next probe.
+            if (hubLane) closeHubGate()
         }
     }
 
@@ -322,6 +384,9 @@ class SyncOrchestrator(
             .getOrNull() ?: 0
         val replication = hubAppReplication ?: return peerChanged
         if (peerChanged > 0) return peerChanged
+        // The hub kept its own lane; when it is down it must not hold the
+        // mutex the inbound peer requests wait on.
+        if (!hubOpen()) return peerChanged
         // A forced round still respects the metered guard: the user asked for
         // a sync, not for a transfer on their mobile data.
         if (gate?.canRunHub() == false) return peerChanged
@@ -396,12 +461,15 @@ class SyncOrchestrator(
      * Runs one legacy stream against one lane and records the outcome for that
      * stream only: a broken agenda must never be reported as a Jotter error.
      * [warnOnFailure] is off where an old peer simply may not serve the stream.
+     * [onError] carries the failure to the caller without changing the outcome,
+     * so the hub can tell "server unreachable" from "payload rejected".
      */
     private suspend fun hopStream(
         stream: String,
         via: String,
         target: String,
         warnOnFailure: Boolean = true,
+        onError: ((Exception) -> Unit)? = null,
         block: suspend () -> Unit
     ): Boolean = try {
         block()
@@ -409,6 +477,7 @@ class SyncOrchestrator(
         true
     } catch (error: Exception) {
         activity.recordRemote(stream, via, target, ok = false, error = error.message)
+        onError?.invoke(error)
         if (warnOnFailure) {
             log.warn("{} sync of {} with {} failed: {}", via, stream, target, error.message)
         } else {
@@ -562,18 +631,52 @@ class SyncOrchestrator(
             return false
         }
         val via = link.kind.name.lowercase()
-        var ok = hopStream(SyncStreams.JOTTER, via, url) { syncJotterHub(link, url, token) }
-        ok = hopStream(SyncStreams.AGENDA, via, url) { syncAgendaHub(link, url, token) } && ok
+        // Hops run inside the sync mutex, so each one gets a short budget.
+        val timeout = RemoteSyncClient.TIMEOUT_HUB_HOP_MS
+        var unreachable = false
+        val note: (Exception) -> Unit = { error ->
+            if (looksUnreachable(error)) unreachable = true
+        }
+        var ok = hopStream(SyncStreams.JOTTER, via, url, onError = note) {
+            syncJotterHub(link, url, token, timeout)
+        }
+        // Every stream would burn the same timeout against the same server, so
+        // one unreachable hop takes the whole lane out until the next probe.
+        if (unreachable) {
+            connections.recordFailure(link.id)
+            closeHubGate()
+            return false
+        }
+        ok = hopStream(SyncStreams.AGENDA, via, url, onError = note) {
+            syncAgendaHub(link, url, token, timeout)
+        } && ok
+        if (unreachable) {
+            connections.recordFailure(link.id)
+            closeHubGate()
+            return false
+        }
         // Older hubs may not expose agenda-timers yet — don't fail the whole hop,
         // but its own stream still says it failed.
-        hopStream(SyncStreams.AGENDA_TIMERS, via, url, warnOnFailure = false) {
-            syncAgendaTimersHub(link, url, token)
+        hopStream(SyncStreams.AGENDA_TIMERS, via, url, warnOnFailure = false, onError = note) {
+            syncAgendaTimersHub(link, url, token, timeout)
         }
         if (!ok) connections.recordFailure(link.id)
         return ok
     }
 
-    private suspend fun syncJotterHub(link: LinkCandidate, url: String, token: String) {
+    /** A hub error that means the server is unreachable, not a bad payload. */
+    private fun looksUnreachable(error: Throwable): Boolean {
+        if (error is java.io.IOException) return true
+        val message = error.message?.lowercase().orEmpty()
+        return UNREACHABLE_HINTS.any { message.contains(it) }
+    }
+
+    private suspend fun syncJotterHub(
+        link: LinkCandidate,
+        url: String,
+        token: String,
+        timeoutMs: Long = RemoteSyncClient.TIMEOUT_HUB_HOP_MS
+    ) {
         val pullCursor = database.hubPullCursor(SyncStreams.JOTTER)
         val pushCursor = database.hubPushCursor(SyncStreams.JOTTER)
         val pushUpTo = syncService.currentSeq()
@@ -586,7 +689,7 @@ class SyncOrchestrator(
             deletions = changes.deletions,
             categories = changes.categories
         )
-        val (response, latencyMs) = remote.sync(url, token, outgoing, timeoutMs = RemoteSyncClient.TIMEOUT_HUB_MS)
+        val (response, latencyMs) = remote.sync(url, token, outgoing, timeoutMs = timeoutMs)
         database.setHubPullCursor(SyncStreams.JOTTER, response.cursor)
         database.setHubPushCursor(SyncStreams.JOTTER, pushUpTo)
         applyJotterPull(response)
@@ -605,7 +708,12 @@ class SyncOrchestrator(
         )
     }
 
-    private suspend fun syncAgendaHub(link: LinkCandidate, url: String, token: String) {
+    private suspend fun syncAgendaHub(
+        link: LinkCandidate,
+        url: String,
+        token: String,
+        timeoutMs: Long = RemoteSyncClient.TIMEOUT_HUB_HOP_MS
+    ) {
         val pullCursor = database.hubPullCursor(SyncStreams.AGENDA)
         val pushCursor = database.hubPushCursor(SyncStreams.AGENDA)
         val pushUpTo = agendaSyncService.currentSeq()
@@ -618,7 +726,7 @@ class SyncOrchestrator(
             deletions = changes.deletions
         )
         val (response, latencyMs) = remote.syncAgenda(
-            url, token, outgoing, timeoutMs = RemoteSyncClient.TIMEOUT_HUB_MS
+            url, token, outgoing, timeoutMs = timeoutMs
         )
         database.setHubPullCursor(SyncStreams.AGENDA, response.cursor)
         database.setHubPushCursor(SyncStreams.AGENDA, pushUpTo)
@@ -638,7 +746,12 @@ class SyncOrchestrator(
         )
     }
 
-    private suspend fun syncAgendaTimersHub(link: LinkCandidate, url: String, token: String) {
+    private suspend fun syncAgendaTimersHub(
+        link: LinkCandidate,
+        url: String,
+        token: String,
+        timeoutMs: Long = RemoteSyncClient.TIMEOUT_HUB_HOP_MS
+    ) {
         val pullCursor = database.hubPullCursor(SyncStreams.AGENDA_TIMERS)
         val pushCursor = database.hubPushCursor(SyncStreams.AGENDA_TIMERS)
         val pushUpTo = agendaTimersSyncService.currentSeq()
@@ -651,7 +764,7 @@ class SyncOrchestrator(
             deletions = changes.deletions
         )
         val (response, latencyMs) = remote.syncAgendaTimers(
-            url, token, outgoing, timeoutMs = RemoteSyncClient.TIMEOUT_HUB_MS
+            url, token, outgoing, timeoutMs = timeoutMs
         )
         database.setHubPullCursor(SyncStreams.AGENDA_TIMERS, response.cursor)
         database.setHubPushCursor(SyncStreams.AGENDA_TIMERS, pushUpTo)
@@ -718,5 +831,18 @@ class SyncOrchestrator(
         const val MAX_ATTEMPTS_PER_TICK = 3
         /** Hub rounds of the universal streams are spaced to spare the server. */
         const val HUB_APP_INTERVAL_MS = 60_000L
+        /** How long the hub stays out of the ladder after a failed probe/hop. */
+        const val HUB_GATE_COOLDOWN_MS = 120_000L
+
+        /** Failure messages that say the server itself is unreachable. */
+        private val UNREACHABLE_HINTS = listOf(
+            "timeout",
+            "timed out",
+            "connect",
+            "unreachable",
+            "refused",
+            "unknownhost",
+            "no route"
+        )
     }
 }
