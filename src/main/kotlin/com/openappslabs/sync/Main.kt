@@ -17,6 +17,7 @@
 package com.openappslabs.sync
 
 import com.openappslabs.atena.sdk.discovery.JvmNetworkFacts
+import com.openappslabs.atena.sdk.discovery.httpBaseUrl
 import com.openappslabs.atena.sdk.hub.HubRendezvousClient
 import com.openappslabs.atena.sdk.selection.SelectorSnapshot
 import com.openappslabs.atena.sdk.selection.TransportSelector
@@ -109,7 +110,7 @@ fun main(args: Array<String>) {
             selfDeviceId = database.deviceId(),
             token = { database.authToken() },
             endpointOf = { deviceId ->
-                peers.get(deviceId)?.let { "http://${it.host}:${it.port}" }
+                peers.get(deviceId)?.baseUrl()
             }
         )
     }

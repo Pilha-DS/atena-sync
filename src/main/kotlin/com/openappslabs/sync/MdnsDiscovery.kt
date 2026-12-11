@@ -69,22 +69,35 @@ class MdnsDiscovery(
         val address = lanIpv4() ?: InetAddress.getLocalHost()
         val dns = JmDNS.create(address, deviceName)
         jmdns = dns
+        // Publish the LAN IPv4 in the TXT record: a resolver that gets both A
+        // and AAAA may pick the IPv6 (often a link-local one without a scope),
+        // and that route is not usable between the desktop and the phone.
+        val advertisedHost = (address as? java.net.Inet4Address)
+            ?.takeIf { !it.isLoopbackAddress }
+            ?.hostAddress
+        val props = buildMap {
+            put("deviceId", deviceId)
+            put("deviceName", deviceName)
+            put("version", BuildInfo.VERSION)
+            put("caps", "jotter,agenda,agenda-timers")
+            if (!advertisedHost.isNullOrBlank()) put("lanHost", advertisedHost)
+        }
         val info = ServiceInfo.create(
             SERVICE_TYPE,
             "atena-sync-$deviceId",
             lanPort,
             0,
             0,
-            mapOf(
-                "deviceId" to deviceId,
-                "deviceName" to deviceName,
-                "version" to BuildInfo.VERSION,
-                "caps" to "jotter,agenda,agenda-timers"
-            )
+            props
         )
         dns.registerService(info)
         dns.addServiceListener(SERVICE_TYPE, listener)
-        log.info("mDNS advertising {} on {}:{}", deviceName, address.hostAddress, lanPort)
+        log.info(
+            "mDNS advertising {} on {}:{}",
+            deviceName,
+            advertisedHost ?: address.hostAddress,
+            lanPort
+        )
         true
     } catch (error: Exception) {
         log.warn("mDNS unavailable: {}", error.message)
@@ -104,6 +117,23 @@ class MdnsDiscovery(
                 ?.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
         }.getOrNull()
 
+    /**
+     * IPv4 first: Android's NSD publishes `Android_x.local` with both families,
+     * and JmDNS may resolve the link-local AAAA first, which has no usable
+     * route from the desktop.
+     */
+    private fun preferredHost(info: ServiceInfo): String? {
+        val addresses = info.inetAddresses?.toList().orEmpty()
+        val ipv4 = addresses.filterIsInstance<java.net.Inet4Address>()
+            .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+            ?: addresses.filterIsInstance<java.net.Inet4Address>().firstOrNull()
+        val ipv6 = addresses.filterIsInstance<java.net.Inet6Address>()
+            .firstOrNull { !it.isLinkLocalAddress && !it.isLoopbackAddress }
+        return (ipv4 ?: ipv6)?.hostAddress
+            ?: info.hostAddresses.firstOrNull { it.isNotBlank() && !it.contains(':') }
+            ?: info.hostAddresses.firstOrNull { it.isNotBlank() }
+    }
+
     private val listener = object : ServiceListener {
         override fun serviceAdded(event: ServiceEvent) {
             jmdns?.requestServiceInfo(event.type, event.name, 1500)
@@ -122,8 +152,8 @@ class MdnsDiscovery(
             val info = event.info ?: return
             val peerId = info.getPropertyString("deviceId") ?: return
             if (peerId == deviceId) return
-            val host = info.inetAddresses.firstOrNull()?.hostAddress
-                ?: info.hostAddresses.firstOrNull()
+            val host = info.getPropertyString("lanHost")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: preferredHost(info)
                 ?: return
             val port = if (info.port > 0) info.port else lanPort
             val name = info.getPropertyString("deviceName") ?: peerId

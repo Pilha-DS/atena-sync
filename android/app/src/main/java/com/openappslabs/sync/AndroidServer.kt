@@ -243,7 +243,7 @@ class AndroidServer(private val context: Context) : AutoCloseable {
                 selfDeviceId = db.deviceId(),
                 token = { db.authToken() },
                 endpointOf = { deviceId ->
-                    peerReg.get(deviceId)?.let { "http://${it.host}:${it.port}" }
+                    peerReg.get(deviceId)?.baseUrl()
                 }
             )
         }

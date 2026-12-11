@@ -6,6 +6,7 @@
 
 package com.openappslabs.sync
 
+import com.openappslabs.atena.sdk.discovery.httpBaseUrl
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.cio.CIO
@@ -137,7 +138,7 @@ class LanPresence(
         val targets = database.listLanEndpoints()
             .filter { it.deviceId != myId && it.host.isNotBlank() && it.port > 0 }
         for (ep in targets) {
-            val ok = ping("http://${ep.host}:${ep.port}")
+            val ok = ping(httpBaseUrl(ep.host, ep.port))
             if (!ok) continue
             val peer = DiscoveredPeer(
                 deviceId = ep.deviceId,

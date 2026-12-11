@@ -6,6 +6,7 @@
 
 package com.openappslabs.sync
 
+import com.openappslabs.atena.sdk.discovery.httpBaseUrl
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
@@ -217,7 +218,7 @@ class PairingService(
 
         val pushed = withContext(Dispatchers.IO) {
             try {
-                val response = http.post("http://$host:$port/v1/pair/complete") {
+                val response = http.post("${httpBaseUrl(host, port)}/v1/pair/complete") {
                     timeout { requestTimeoutMillis = 4_000 }
                     contentType(ContentType.Application.Json)
                     setBody(complete)

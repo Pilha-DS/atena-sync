@@ -16,6 +16,7 @@
 
 package com.openappslabs.sync
 
+import com.openappslabs.atena.sdk.discovery.httpBaseUrl
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
@@ -69,7 +70,7 @@ class PeerProbe(
     ): Pair<Boolean, Long> {
         val started = System.nanoTime()
         val ok = runCatching {
-            val response = http.post("http://$host:$port/v1/peer/probe") {
+            val response = http.post("${httpBaseUrl(host, port)}/v1/peer/probe") {
                 timeout {
                     connectTimeoutMillis = 800
                     requestTimeoutMillis = timeoutMs

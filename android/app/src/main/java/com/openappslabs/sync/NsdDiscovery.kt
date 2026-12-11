@@ -19,12 +19,14 @@ package com.openappslabs.sync
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import java.util.ArrayDeque
 
 /** Android Network Service Discovery for `_atena-sync._tcp`. */
 class NsdDiscovery(
-    context: Context,
+    private val context: Context,
     private val deviceId: String,
     private val deviceName: String,
     private val lanPort: Int,
@@ -34,18 +36,35 @@ class NsdDiscovery(
 ) : AutoCloseable {
 
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val main = Handler(Looper.getMainLooper())
+    private var started = false
     private var registered = false
+    private var registrationPending = false
+    private var discoveryPending = false
     private var discovering = false
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     private var resolveInFlight = false
 
+    /** Re-registers/advertises after a boot without network or a daemon restart. */
+    private val retry = object : Runnable {
+        override fun run() {
+            if (!started) return
+            if (!registered && !registrationPending) register()
+            if (!discovering && !discoveryPending) discover()
+            main.postDelayed(this, RETRY_MS)
+        }
+    }
+
     private val registrationListener = object : NsdManager.RegistrationListener {
         override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
             registered = true
+            registrationPending = false
             Log.i(TAG, "NSD registered ${serviceInfo.serviceName}")
         }
 
         override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+            registered = false
+            registrationPending = false
             Log.w(TAG, "NSD register failed: $errorCode")
         }
 
@@ -57,10 +76,16 @@ class NsdDiscovery(
     }
 
     private val discoveryListener = object : NsdManager.DiscoveryListener {
-        override fun onDiscoveryStarted(regType: String) = Unit
-        override fun onDiscoveryStopped(serviceType: String) = Unit
+        override fun onDiscoveryStarted(regType: String) {
+            discovering = true
+            discoveryPending = false
+        }
+        override fun onDiscoveryStopped(serviceType: String) {
+            discovering = false
+        }
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
             discovering = false
+            discoveryPending = false
             Log.w(TAG, "NSD discover start failed: $errorCode")
         }
         override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
@@ -119,7 +144,13 @@ class NsdDiscovery(
         val attrs = serviceInfo.attributes
         val peerId = attrs["deviceId"]?.toString(Charsets.UTF_8) ?: return
         if (peerId == deviceId) return
-        val host = serviceInfo.host?.hostAddress ?: return
+        // Prefer the IPv4 the peer put in its TXT record. Android's resolver
+        // may otherwise return the IPv6 (a global address the router does not
+        // route, or a link-local one without a scope), and the LAN hop fails.
+        val advertised = attrs["lanHost"]?.toString(Charsets.UTF_8)?.trim()
+        val host = advertised?.takeIf { it.isNotEmpty() && it.isUsableHost() }
+            ?: usableHost(serviceInfo.host)
+            ?: return
         val name = attrs["deviceName"]?.toString(Charsets.UTF_8) ?: peerId
         val port = if (serviceInfo.port > 0) serviceInfo.port else lanPort
         val peer = DiscoveredPeer(
@@ -146,7 +177,14 @@ class NsdDiscovery(
     }
 
     fun start() {
-        if (registered || discovering) return
+        if (started) return
+        started = true
+        register()
+        discover()
+        main.postDelayed(retry, RETRY_MS)
+    }
+
+    private fun register() {
         val info = NsdServiceInfo().apply {
             serviceName = "atena-sync-$deviceId"
             serviceType = SERVICE_TYPE
@@ -155,13 +193,42 @@ class NsdDiscovery(
             setAttribute("deviceName", deviceName.take(40))
             setAttribute("version", BuildInfo.VERSION)
             setAttribute("caps", "jotter,agenda,agenda-timers")
+            // Same reasoning as the desktop TXT record: make the Wi-Fi IPv4
+            // explicit so the other side does not have to choose a family.
+            lanIpv4HostAndroid(context)?.takeIf { it.isUsableHost() }?.let {
+                setAttribute("lanHost", it)
+            }
         }
-        nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, registrationListener)
-        nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-        discovering = true
+        registrationPending = true
+        runCatching { nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, registrationListener) }
+            .onFailure {
+                registrationPending = false
+                Log.w(TAG, "NSD register call failed: ${it.message}")
+            }
+    }
+
+    private fun discover() {
+        discoveryPending = true
+        runCatching { nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener) }
+            .onFailure {
+                discoveryPending = false
+                Log.w(TAG, "NSD discover call failed: ${it.message}")
+            }
+    }
+
+    /** True when the string is not a link-local IPv6 (which needs a scope). */
+    private fun String.isUsableHost(): Boolean =
+        !startsWith("fe80:", ignoreCase = true) && !startsWith("[fe80:", ignoreCase = true)
+
+    private fun usableHost(address: java.net.InetAddress?): String? = when {
+        address == null -> null
+        address is java.net.Inet6Address && address.isLinkLocalAddress -> null
+        else -> address.hostAddress
     }
 
     override fun close() {
+        started = false
+        main.removeCallbacks(retry)
         synchronized(this) {
             resolveQueue.clear()
             resolveInFlight = false
@@ -172,11 +239,13 @@ class NsdDiscovery(
         }
         if (registered) {
             runCatching { nsd.unregisterService(registrationListener) }
+            registered = false
         }
     }
 
     companion object {
         private const val TAG = "AtenaSyncNsd"
+        private const val RETRY_MS = 30_000L
         const val SERVICE_TYPE = "_atena-sync._tcp."
     }
 }
