@@ -95,6 +95,15 @@ fun LocalServiceScreen(state: SyncUiState) {
                     )
                 }
             }
+            Spacer(Modifier.height(Spacing.sm))
+            AtButton(
+                "Reiniciar daemon",
+                { state.restartDaemon() },
+                Modifier.fillMaxWidth(),
+                enabled = !state.busy,
+                variant = ButtonVariant.Secondary,
+                icon = AtIcons.Power
+            )
         }
 
         item("info") {
@@ -115,15 +124,16 @@ fun LocalServiceScreen(state: SyncUiState) {
         item("note") {
             Column {
                 Text(
-                    "Reiniciar ou parar o serviço não é exposto pela interface: o daemon é gerenciado pelo " +
-                        "processo do sistema, e a interface não controla o ciclo de vida dele.",
+                    "Reiniciar encerra o daemon atual e sobe de novo pelo systemd (quando ele supervisiona " +
+                        "o serviço) ou pelo launcher instalado. A interface continua aberta e volta a " +
+                        "conversar com ele sozinha.",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textMuted
                 )
                 Spacer(Modifier.height(Spacing.sm))
                 Text(
-                    "O painel é atualizado automaticamente a cada poucos segundos. Nenhuma atualização extra " +
-                        "de rede é disparada por esta tela.",
+                    "Use quando o daemon parar de responder, ficar preso ou perder a descoberta da rede. " +
+                        "O painel é atualizado automaticamente a cada poucos segundos.",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textMuted
                 )

@@ -24,12 +24,21 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SyncForegroundService : Service() {
 
     private var server: AndroidServer? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val restarting = AtomicBoolean(false)
+    private var startAttempts = 0
+
+    @Volatile
+    private var destroyed = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -39,22 +48,59 @@ class SyncForegroundService : Service() {
             return START_NOT_STICKY
         }
         startForeground(NOTIFICATION_ID, buildNotification())
-        if (server == null) {
-            try {
-                server = AndroidServer(applicationContext).also { it.start() }
-                activeServer = server
-            } catch (error: Throwable) {
-                android.util.Log.e("AtenaSyncAndroid", "failed to start server", error)
-                // Keep the foreground service (and the activity process) alive so
-                // the UI can show the failure instead of the app vanishing.
-                server = null
-                activeServer = null
-            }
+        when {
+            intent?.action == ACTION_RESTART -> restartServer()
+            server == null && !restarting.get() -> startServer()
         }
         return START_STICKY
     }
 
+    private fun startServer() {
+        if (server != null) return
+        try {
+            server = AndroidServer(applicationContext).also { it.start() }
+            activeServer = server
+            startAttempts = 0
+        } catch (error: Throwable) {
+            android.util.Log.e("AtenaSyncAndroid", "failed to start server", error)
+            // Keep the foreground service (and the activity process) alive so
+            // the UI can show the failure instead of the app vanishing.
+            server = null
+            activeServer = null
+            // A port or NSD slot can stay busy for a moment after a restart;
+            // retry a few times instead of leaving the daemon dead.
+            if (!destroyed && startAttempts < MAX_START_ATTEMPTS) {
+                startAttempts++
+                handler.postDelayed({
+                    if (!destroyed && !restarting.get() && server == null) startServer()
+                }, RETRY_DELAY_MS * startAttempts)
+            }
+        }
+    }
+
+    /**
+     * Closes the current server and opens a new one. `AndroidServer.close()`
+     * stops two Ktor engines and NSD, so it runs off the main thread; the new
+     * instance is built back on the main thread, like the first boot.
+     */
+    private fun restartServer() {
+        if (!restarting.compareAndSet(false, true)) return
+        val previous = server
+        server = null
+        if (activeServer === previous) activeServer = null
+        Thread({
+            runCatching { previous?.close() }
+            handler.post {
+                if (!destroyed) startServer()
+                restarting.set(false)
+            }
+        }, "atena-sync-restart").start()
+    }
+
     override fun onDestroy() {
+        destroyed = true
+        handler.removeCallbacksAndMessages(null)
+        restarting.set(false)
         server?.close()
         if (activeServer === server) activeServer = null
         server = null
@@ -91,6 +137,10 @@ class SyncForegroundService : Service() {
         const val CHANNEL_ID = "atena_sync"
         const val NOTIFICATION_ID = 18765
         const val ACTION_STOP = "com.openappslabs.sync.STOP"
+        private const val ACTION_RESTART = "com.openappslabs.sync.RESTART"
+        /** Start retries after a failed bind; the attempt number multiplies it. */
+        private const val RETRY_DELAY_MS = 3_000L
+        private const val MAX_START_ATTEMPTS = 5
 
         @Volatile
         var activeServer: AndroidServer? = null
@@ -98,6 +148,17 @@ class SyncForegroundService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, SyncForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        /** Rebuilds the local server without stopping the foreground service. */
+        fun restart(context: Context) {
+            val intent = Intent(context, SyncForegroundService::class.java)
+                .setAction(ACTION_RESTART)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {

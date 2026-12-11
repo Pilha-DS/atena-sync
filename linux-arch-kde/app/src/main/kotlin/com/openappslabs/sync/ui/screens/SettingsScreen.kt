@@ -147,7 +147,8 @@ private fun SettingsRoot(state: SyncUiState) {
 
         item("footer") {
             Text(
-                "Alterar limites do clipboard, log de erros e reinício do serviço ainda não são expostos pelo daemon.",
+                "Alterar limites do clipboard e o log detalhado ainda não são expostos pelo daemon. " +
+                    "O reinício do serviço fica em Serviço local.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textMuted,
                 modifier = Modifier.padding(top = Spacing.sm)

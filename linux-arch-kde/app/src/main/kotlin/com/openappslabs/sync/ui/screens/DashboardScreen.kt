@@ -143,6 +143,17 @@ fun DashboardScreen(state: SyncUiState) {
                         }
                     }
                 }
+                if (!serviceOk) {
+                    Spacer(Modifier.height(Spacing.sm))
+                    AtButton(
+                        "Reiniciar daemon",
+                        { state.restartDaemon() },
+                        Modifier.fillMaxWidth(),
+                        enabled = !state.busy,
+                        variant = ButtonVariant.Secondary,
+                        icon = AtIcons.Power
+                    )
+                }
             }
         }
 
@@ -293,6 +304,14 @@ fun DashboardScreen(state: SyncUiState) {
                             variant = ButtonVariant.Secondary,
                             icon = AtIcons.Devices
                         )
+                        AtButton(
+                            "Reiniciar daemon",
+                            { state.restartDaemon() },
+                            Modifier.fillMaxWidth(),
+                            enabled = !state.busy,
+                            variant = ButtonVariant.Secondary,
+                            icon = AtIcons.Power
+                        )
                     }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
@@ -315,6 +334,13 @@ fun DashboardScreen(state: SyncUiState) {
                             { state.open(Destination.Devices) },
                             variant = ButtonVariant.Secondary,
                             icon = AtIcons.Devices
+                        )
+                        AtButton(
+                            "Reiniciar daemon",
+                            { state.restartDaemon() },
+                            variant = ButtonVariant.Secondary,
+                            enabled = !state.busy,
+                            icon = AtIcons.Power
                         )
                     }
                 }

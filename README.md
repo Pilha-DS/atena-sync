@@ -59,6 +59,14 @@ publicado pela metade.
 Escada no mesmo ciclo: `LAN → hub_wifi → hub_cellular` (pula o que estiver
 desligado ou em backoff).
 
+O hub é checado com `GET /health` a cada ciclo, **fora** do mutex de sync. Se
+não responder, as lanes `hub_*` saem da escada por `HUB_GATE_COOLDOWN_MS`
+(120 s) e voltam na sondagem seguinte; um hop de hub que falha por
+conexão/timeout fecha a porteira na hora. Cada hop de hub tem orçamento curto
+(`TIMEOUT_HUB_HOP_MS`, 4 s) e o timeout LAN é 8 s. Sem isso, um hub fora do ar
+segurava o mutex pelo timeout inteiro: o sync da LAN parava junto, porque o
+celular desistia do pedido antes de o PC responder.
+
 ```bash
 # listar
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18765/v1/transports
@@ -497,6 +505,14 @@ Dados: `~/.local/share/atena-sync/`. Daemon: `~/.local/opt/atena-sync/`.
 
 A GUI tem três menus (estilo KDE): **Dashboard** (gráfico de syncs), **Sync**
 (dispositivos linkados, pedidos, token manual, transportes) e **Apps**.
+
+**Reiniciar daemon** fica no Dashboard e em **Sync → Serviço local**. O botão
+pára o daemon (unit de usuário quando existir) e sobe de novo pelo launcher
+instalado, esperando o `/health` responder antes de dizer que deu certo — serve
+para quando o processo fica preso ou perde o mDNS. No celular, o mesmo botão
+aparece no card principal (quando o serviço está fora) e em **Diagnóstico**:
+fecha o servidor Ktor/NSD e abre outro sem derrubar a notificação de serviço em
+primeiro plano.
 
 ### Arch Linux (AUR)
 

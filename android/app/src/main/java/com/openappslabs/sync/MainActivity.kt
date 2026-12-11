@@ -111,6 +111,7 @@ class MainActivity : Activity() {
 
     private var refreshInFlight = false
     private var serviceError: String? = null
+    private var restartingDaemon = false
 
     /** Last SSID suggested in this session, used by "Esquecer". */
     private var lastApSsid: String = ""
@@ -591,6 +592,12 @@ class MainActivity : Activity() {
         card.addView(ui.kvRow("Rede atual", humanNetwork(status?.network.orEmpty())))
         card.addView(ui.kvRow("Transporte ativo", preferred?.let { humanLane(it) } ?: "—"))
         card.addView(ui.kvRow("Última sincronização", lastHistory.maxByOrNull { it.t }?.let { fmt(it.t) } ?: "—"))
+        if (state == HeroState.Unavailable) {
+            card.addView(ui.spacer(10))
+            card.addView(ui.secondaryButton("Reiniciar daemon", iconRes = R.drawable.ic_power) {
+                restartDaemon()
+            }.fillWidth())
+        }
         contentBox.addView(card)
     }
 
@@ -1811,6 +1818,29 @@ class MainActivity : Activity() {
         contentBox.addView(advanced)
     }
 
+    /**
+     * Rebuilds the local server from the UI. The foreground service keeps
+     * running, closes the current Ktor/NSD stack and opens a new one, so a
+     * daemon that got frozen or lost mDNS/NSD comes back on its own.
+     */
+    private fun restartDaemon() {
+        if (restartingDaemon) return
+        restartingDaemon = true
+        serviceError = null
+        ui.toast("Reiniciando serviço local…")
+        runCatching { SyncForegroundService.restart(this) }
+            .onFailure {
+                restartingDaemon = false
+                serviceError = it.message ?: "Falha ao reiniciar o serviço local"
+                ui.toast(serviceError.orEmpty())
+                refreshHeader()
+            }
+        handler.postDelayed({
+            restartingDaemon = false
+            if (!isFinishing) refreshAsync()
+        }, 2_500)
+    }
+
     private fun renderDiagnostics() {
         val status = lastStatus
         contentBox.addView(
@@ -1834,6 +1864,15 @@ class MainActivity : Activity() {
         envCard.addView(ui.kvRow("Loopback", "${status?.loopbackPort ?: 0}", mono = true))
         envCard.addView(ui.kvRow("LAN", "${status?.lanPort ?: 0}", mono = true))
         contentBox.addView(envCard)
+        contentBox.addView(ui.spacer(8))
+        contentBox.addView(ui.secondaryButton("Reiniciar daemon", iconRes = R.drawable.ic_power) {
+            restartDaemon()
+        }.fillWidth())
+        contentBox.addView(ui.spacer(4))
+        contentBox.addView(ui.muted(
+            "Encerra o servidor atual e sobe de novo sem fechar o app. Use quando o serviço ficar preso " +
+                "ou parar de encontrar os outros aparelhos."
+        ))
 
         contentBox.addView(ui.spacer(12))
         val networkCard = ui.surfaceCard(16)

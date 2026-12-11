@@ -264,6 +264,18 @@ class SyncUiState(
         PairActionResponse(ok = !status.active, message = "Rede privada encerrada")
     }
 
+    /**
+     * Restarts the daemon process. The GUI keeps running: only the loopback
+     * service goes away for a few seconds, and [refresh] reconnects on its own.
+     */
+    fun restartDaemon() = runAction {
+        val result = DaemonControl.restart()
+        PairActionResponse(
+            ok = result.isSuccess,
+            message = result.getOrElse { it.message ?: "falha ao reiniciar o daemon" }
+        )
+    }
+
     /** Feedback for UI-only actions (copy). */
     fun notify(message: String) {
         actionMessage = message
