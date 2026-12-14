@@ -530,6 +530,8 @@ class Database(private val file: Path) {
                 origin_device_id TEXT NOT NULL DEFAULT '',
                 deleted INTEGER NOT NULL DEFAULT 0,
                 deleted_at INTEGER NOT NULL DEFAULT 0,
+                security_profile TEXT NOT NULL DEFAULT 'LEGACY',
+                security_version INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (app_id, atena_id)
             )
             """.trimIndent(),
@@ -550,9 +552,82 @@ class Database(private val file: Path) {
             )
             """.trimIndent(),
             "CREATE INDEX IF NOT EXISTS index_app_blobs_hash ON app_blobs (hash)",
-            "CREATE INDEX IF NOT EXISTS index_app_blobs_stream ON app_blobs (app_id, atena_id)"
+            "CREATE INDEX IF NOT EXISTS index_app_blobs_stream ON app_blobs (app_id, atena_id)",
+            // Security Core additive tables: opaque signed records and
+            // recovery state. Content keys never live in the daemon.
+            """
+            CREATE TABLE IF NOT EXISTS security_authority (
+                authority_id TEXT PRIMARY KEY,
+                authority_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS security_records (
+                record_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT '',
+                payload TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            "CREATE INDEX IF NOT EXISTS index_security_records_kind ON security_records (kind)",
+            """
+            CREATE TABLE IF NOT EXISTS recovery_vaults (
+                user_id INTEGER PRIMARY KEY,
+                vault_json TEXT NOT NULL,
+                vault_id TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 0,
+                authority_epoch INTEGER NOT NULL DEFAULT 0,
+                policy_version INTEGER NOT NULL DEFAULT 0,
+                payload_sha256 TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS recovery_requests (
+                request_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                consumed_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS recovery_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            "CREATE INDEX IF NOT EXISTS index_recovery_audit_user ON recovery_audit (user_id, at)",
+            """
+            CREATE TABLE IF NOT EXISTS account_totp (
+                user_id INTEGER PRIMARY KEY,
+                secret TEXT NOT NULL DEFAULT '',
+                confirmed INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS account_backup_codes (
+                user_id INTEGER NOT NULL,
+                code_hash TEXT NOT NULL,
+                consumed_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, code_hash)
+            )
+            """.trimIndent()
         )
         statements.forEach { connection.execSQL(it) }
+        ensureColumn(connection, "app_streams", "security_profile", "TEXT NOT NULL DEFAULT 'LEGACY'")
+        ensureColumn(connection, "app_streams", "security_version", "INTEGER NOT NULL DEFAULT 0")
+    }
+
+    private fun ensureColumn(connection: SQLiteDatabase, table: String, column: String, ddl: String) {
+        val exists = connection.queryList("PRAGMA table_info($table)") { it.getString("name") }
+            .any { it == column }
+        if (!exists) connection.execSQL("ALTER TABLE $table ADD COLUMN $column $ddl")
     }
 
     private fun migratePeerCursors(connection: SQLiteDatabase) {

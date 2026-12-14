@@ -17,6 +17,8 @@
 package com.openappslabs.sync
 
 import android.database.sqlite.SQLiteDatabase
+import com.openappslabs.atena.sdk.security.StreamSecurity
+import com.openappslabs.atena.sdk.security.StreamSecurityCheck
 import com.openappslabs.atena.sdk.store.PushOutcome
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -41,7 +43,7 @@ class AppStreamStore(
         connection.queryList(
             """
             SELECT app_id, atena_id, contract, revision, updated_at, size, deleted, server_time,
-                   origin_device_id
+                   origin_device_id, security_profile, security_version
             FROM app_streams
             ORDER BY updated_at DESC
             LIMIT ?
@@ -76,6 +78,17 @@ class AppStreamStore(
         }
         return database.write { connection ->
             val current = load(connection, appId, atenaId)
+            when (StreamSecurity.check(current, request)) {
+                StreamSecurityCheck.OK -> Unit
+                StreamSecurityCheck.INVALID_SECURE_ENVELOPE ->
+                    return@write PushOutcome.InvalidSecureEnvelope
+                StreamSecurityCheck.DOWNGRADE_REJECTED ->
+                    return@write if (current != null) {
+                        PushOutcome.Conflict("security downgrade rejected", current)
+                    } else {
+                        PushOutcome.InvalidSecureEnvelope
+                    }
+            }
             if (!request.force && current != null && current.contract.isNotEmpty() &&
                 current.contract != request.contract
             ) {
@@ -99,7 +112,10 @@ class AppStreamStore(
             ) {
                 return@write PushOutcome.Ignored(current)
             }
-            writeSnapshot(connection, appId, atenaId, request.contract, updatedAt, origin, encoded)
+            writeSnapshot(
+                connection, appId, atenaId, request.contract, updatedAt, origin, encoded,
+                request.securityProfile, request.securityVersion
+            )
             log.debug("app stream {}/{} stored (updatedAt={}, {} B)", appId, atenaId, updatedAt, encoded?.length ?: 0)
             PushOutcome.Applied(load(connection, appId, atenaId)!!)
         }
@@ -111,7 +127,10 @@ class AppStreamStore(
         if (current.deleted) return@write current
         val now = System.currentTimeMillis()
         val updatedAt = maxOf(version ?: 0L, now)
-        writeTombstone(connection, appId, atenaId, updatedAt, current.originDeviceId.ifEmpty { deviceId() }, now)
+        writeTombstone(
+            connection, appId, atenaId, updatedAt, current.originDeviceId.ifEmpty { deviceId() }, now,
+            current.securityProfile, current.securityVersion
+        )
         load(connection, appId, atenaId)
     }
 
@@ -121,6 +140,25 @@ class AppStreamStore(
      */
     override fun applyRemote(remote: AppStreamDto): Boolean = database.write { connection ->
         val current = load(connection, remote.appId, remote.atenaId)
+        if (remote.deleted) {
+            // A tombstone has no payload; only profile downgrades are checked.
+            if (current?.securityProfile == StreamSecurity.SECURE &&
+                remote.securityProfile != StreamSecurity.SECURE
+            ) {
+                return@write false
+            }
+        } else {
+            when (StreamSecurity.check(
+                existingProfileRaw = current?.securityProfile,
+                existingVersion = current?.securityVersion ?: 0,
+                incomingProfileRaw = remote.securityProfile,
+                incomingVersion = remote.securityVersion,
+                data = remote.data
+            )) {
+                StreamSecurityCheck.OK -> Unit
+                else -> return@write false
+            }
+        }
         if (current != null &&
             !streamWins(remote.updatedAt, remote.originDeviceId, current.updatedAt, current.originDeviceId)
         ) {
@@ -130,14 +168,16 @@ class AppStreamStore(
         if (remote.deleted) {
             writeTombstone(
                 connection, remote.appId, remote.atenaId, remote.updatedAt,
-                remote.originDeviceId.ifEmpty { deviceId() }, now
+                remote.originDeviceId.ifEmpty { deviceId() }, now,
+                remote.securityProfile, remote.securityVersion
             )
         } else {
             val encoded = remote.data?.toString()
             if (encoded != null && encoded.toByteArray(Charsets.UTF_8).size > maxSnapshotBytes) return@write false
             writeSnapshot(
                 connection, remote.appId, remote.atenaId, remote.contract,
-                remote.updatedAt, remote.originDeviceId.ifEmpty { deviceId() }, encoded
+                remote.updatedAt, remote.originDeviceId.ifEmpty { deviceId() }, encoded,
+                remote.securityProfile, remote.securityVersion
             )
         }
         log.debug("app stream {}/{} pulled from {} (updatedAt={})",
@@ -234,7 +274,9 @@ class AppStreamStore(
         contract: String,
         updatedAt: Long,
         origin: String,
-        encoded: String?
+        encoded: String?,
+        securityProfile: String = StreamSecurity.LEGACY,
+        securityVersion: Int = 0
     ) {
         val now = System.currentTimeMillis()
         val revision = (connection.query(
@@ -244,8 +286,9 @@ class AppStreamStore(
         connection.execute(
             """
             INSERT INTO app_streams(app_id, atena_id, contract, revision, content_type, data, digest,
-                                    size, updated_at, server_time, origin_device_id, deleted, deleted_at)
-            VALUES(?,?,?,?,'application/json',?,?,?,?,?,?,0,0)
+                                    size, updated_at, server_time, origin_device_id, deleted, deleted_at,
+                                    security_profile, security_version)
+            VALUES(?,?,?,?,'application/json',?,?,?,?,?,?,0,0,?,?)
             ON CONFLICT(app_id, atena_id) DO UPDATE SET
                 contract = excluded.contract,
                 revision = excluded.revision,
@@ -256,10 +299,13 @@ class AppStreamStore(
                 server_time = excluded.server_time,
                 origin_device_id = excluded.origin_device_id,
                 deleted = 0,
-                deleted_at = 0
+                deleted_at = 0,
+                security_profile = excluded.security_profile,
+                security_version = excluded.security_version
             """.trimIndent(),
             appId, atenaId, contract, revision, encoded,
-            sha256Hex(bytes ?: ByteArray(0)), bytes?.size ?: 0, updatedAt, now, origin
+            sha256Hex(bytes ?: ByteArray(0)), bytes?.size ?: 0, updatedAt, now, origin,
+            securityProfile, securityVersion.coerceAtLeast(0)
         )
     }
 
@@ -269,7 +315,9 @@ class AppStreamStore(
         atenaId: String,
         updatedAt: Long,
         origin: String,
-        now: Long
+        now: Long,
+        securityProfile: String = StreamSecurity.LEGACY,
+        securityVersion: Int = 0
     ) {
         val revision = (connection.query(
             "SELECT revision FROM app_streams WHERE app_id = ? AND atena_id = ?", appId, atenaId
@@ -277,8 +325,9 @@ class AppStreamStore(
         connection.execute(
             """
             INSERT INTO app_streams(app_id, atena_id, contract, revision, content_type, data, digest,
-                                    size, updated_at, server_time, origin_device_id, deleted, deleted_at)
-            VALUES(?,?,?,?,'application/json',NULL,'',0,?,?,?,1,?)
+                                    size, updated_at, server_time, origin_device_id, deleted, deleted_at,
+                                    security_profile, security_version)
+            VALUES(?,?,?,?,'application/json',NULL,'',0,?,?,?,1,?,?,?)
             ON CONFLICT(app_id, atena_id) DO UPDATE SET
                 revision = excluded.revision,
                 data = NULL,
@@ -288,20 +337,24 @@ class AppStreamStore(
                 server_time = excluded.server_time,
                 origin_device_id = excluded.origin_device_id,
                 deleted = 1,
-                deleted_at = excluded.deleted_at
+                deleted_at = excluded.deleted_at,
+                security_profile = excluded.security_profile,
+                security_version = excluded.security_version
             """.trimIndent(),
             appId, atenaId,
             connection.query(
                 "SELECT contract FROM app_streams WHERE app_id = ? AND atena_id = ?", appId, atenaId
             ) { it.getString(1) } ?: "",
-            revision, updatedAt, now, origin, now
+            revision, updatedAt, now, origin, now,
+            securityProfile, securityVersion.coerceAtLeast(0)
         )
     }
 
     private fun load(connection: SQLiteDatabase, appId: String, atenaId: String): AppStreamDto? =
         connection.query(
             "SELECT app_id, atena_id, contract, revision, data, updated_at, server_time, " +
-                "origin_device_id, deleted FROM app_streams WHERE app_id = ? AND atena_id = ?",
+                "origin_device_id, deleted, security_profile, security_version " +
+                "FROM app_streams WHERE app_id = ? AND atena_id = ?",
             appId, atenaId
         ) {
             val deleted = it.getInt("deleted") != 0
@@ -315,7 +368,9 @@ class AppStreamStore(
                 serverTime = it.getLong("server_time"),
                 originDeviceId = it.getString("origin_device_id") ?: "",
                 deleted = deleted,
-                data = if (deleted || raw == null) null else parse(raw)
+                data = if (deleted || raw == null) null else parse(raw),
+                securityProfile = it.getString("security_profile") ?: StreamSecurity.LEGACY,
+                securityVersion = it.getInt("security_version")
             )
         }
 
@@ -331,7 +386,9 @@ class AppStreamStore(
         sizeBytes = getLong(6),
         originDeviceId = getString(9) ?: "",
         deleted = getInt(7) != 0,
-        serverTime = getLong(8)
+        serverTime = getLong(8),
+        securityProfile = getString(10) ?: StreamSecurity.LEGACY,
+        securityVersion = getInt(11)
     )
 
     private fun Row.readBlob(): AppBlobDto = AppBlobDto(
