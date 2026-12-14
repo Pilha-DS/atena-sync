@@ -292,8 +292,10 @@ fun Application.configureSyncApi(
             connections.policy().apply(
                 mapOf(
                     TransportPolicy.ID_LAN to body.lan,
+                    TransportPolicy.ID_SYNC_P2P_LAN to body.sync_p2p_lan,
                     TransportPolicy.ID_AP_HOST to body.ap_host,
                     TransportPolicy.ID_AP_JOIN to body.ap_join,
+                    TransportPolicy.ID_SYNC_P2P_AP to body.sync_p2p_ap,
                     TransportPolicy.ID_HUB_WIFI to body.hub_wifi,
                     TransportPolicy.ID_HUB_CELLULAR to body.hub_cellular,
                     TransportPolicy.ID_P2P_REMOTE to body.p2p_remote,
@@ -367,22 +369,58 @@ fun Application.configureSyncApi(
             )
         }
 
-        // Credentials for the daemon-hosted private AP. Derived from the
-        // pairing token + the two device ids, so both sides agree without
-        // typing a password. The PSK only leaves the daemon over loopback.
+        get("/v1/ap/settings") {
+            val onLoopback = call.request.local.remoteHost in LOOPBACK_HOSTS
+            if (!onLoopback && !authorize(call, database)) return@get
+            call.respond(
+                ApSettingsResponse(
+                    autoConnect = database.apAutoConnect(),
+                    role = database.apRoleMode(),
+                    effectiveRole = connections.policy().apEffectiveRole().orEmpty()
+                )
+            )
+        }
+
+        put("/v1/ap/settings") {
+            if (call.request.local.remoteHost !in LOOPBACK_HOSTS) {
+                call.respond(HttpStatusCode.Forbidden, ErrorResponse("ap settings only on loopback"))
+                return@put
+            }
+            val body = call.receive<ApSettingsRequest>()
+            body.auto_connect?.let { database.setApAutoConnect(it) }
+            body.role?.let { database.setApRoleMode(it) }
+            connections.policy().applyApRoleOverride(database.apRoleMode())
+            call.respond(
+                ApSettingsResponse(
+                    autoConnect = database.apAutoConnect(),
+                    role = database.apRoleMode(),
+                    effectiveRole = connections.policy().apEffectiveRole().orEmpty(),
+                    message = "Configuração de AP salva"
+                )
+            )
+        }
+
+        // Credentials for the private AP. Derived from the pairing token + the
+        // two device ids, so both sides agree without typing a password. When
+        // this phone hosts a system hotspot, its real SSID/passphrase are
+        // returned so the paired PC can join it. Authenticated by the token.
         get("/v1/ap") {
             val onLoopback = call.request.local.remoteHost in LOOPBACK_HOSTS
             if (!onLoopback && !authorize(call, database)) return@get
             val peerId = call.request.queryParameters["peer"].orEmpty()
             val creds = ApIdentity.derive(database.authToken(), database.deviceId(), peerId)
             val status = apManager?.status()
+            val hosted = status != null && status.active && status.role == ApManager.ROLE_HOST
+            val ssid = if (hosted && status!!.ssid.isNotBlank()) status.ssid else creds.ssid
+            val psk = if (hosted && status!!.passphrase.isNotBlank()) status.passphrase else creds.psk
             val host = status?.host?.takeIf { it.isNotBlank() } ?: ApManager.hostAddress()
             call.respond(
                 ApInfoResponse(
                     implemented = apManager != null,
                     active = status?.active ?: false,
-                    ssid = creds.ssid,
-                    psk = if (onLoopback) creds.psk else "",
+                    role = status?.role ?: ApManager.ROLE_NONE,
+                    ssid = ssid,
+                    psk = psk,
                     hidden = creds.hidden,
                     host = host,
                     port = config.lanPort,

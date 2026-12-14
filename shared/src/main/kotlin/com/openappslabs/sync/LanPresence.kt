@@ -147,17 +147,12 @@ class LanPresence(
                 port = ep.port
             )
             peers.upsert(peer)
-            connections.upsert(
-                LinkCandidate(
-                    id = ConnectionManager.lanId(ep.deviceId),
-                    kind = LinkKind.LAN,
-                    available = true,
-                    label = peer.deviceName,
-                    peerHost = ep.host,
-                    peerPort = ep.port,
-                    peerDeviceId = ep.deviceId,
-                    batteryImpact = 5
-                )
+            connections.upsertLanPeer(
+                peerDeviceId = ep.deviceId,
+                host = ep.host,
+                port = ep.port,
+                label = peer.deviceName,
+                batteryImpact = 5
             )
             database.upsertLanEndpoint(ep.deviceId, ep.host, ep.port, peer.deviceName)
             log.info("LAN endpoint alive: {} at {}:{}", peer.deviceName, ep.host, ep.port)

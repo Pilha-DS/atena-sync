@@ -67,6 +67,8 @@ class SyncUiState(
         private set
     var ap by mutableStateOf(ApInfoResponse())
         private set
+    var apSettings by mutableStateOf(ApSettingsResponse())
+        private set
     var clipboardItems by mutableStateOf(ClipboardItemsResponse())
         private set
     var clipboardState by mutableStateOf(ClipboardStateResponse())
@@ -223,6 +225,7 @@ class SyncUiState(
                 val apPeer = apPeerId.ifBlank { pair.pairedDevices.firstOrNull()?.deviceId.orEmpty() }
                 apPeerId = apPeer
                 ap = runCatching { api.ap(apPeer) }.getOrDefault(ApInfoResponse())
+                apSettings = runCatching { api.apSettings() }.getOrDefault(ApSettingsResponse())
                 clipboardItems = runCatching { api.clipboard(0L, 200) }
                     .getOrDefault(ClipboardItemsResponse())
                 clipboardState = runCatching { api.clipboardState() }
@@ -264,6 +267,21 @@ class SyncUiState(
         PairActionResponse(ok = !status.active, message = "Rede privada encerrada")
     }
 
+    fun setApAutoConnect(enabled: Boolean) = runAction {
+        val response = api.setApSettings(ApSettingsRequest(auto_connect = enabled))
+        apSettings = response
+        PairActionResponse(
+            ok = true,
+            message = if (enabled) "Conexão automática do AP ligada" else "Conexão automática do AP desligada"
+        )
+    }
+
+    fun setApRoleMode(role: String) = runAction {
+        val response = api.setApSettings(ApSettingsRequest(role = role))
+        apSettings = response
+        PairActionResponse(ok = true, message = "Papel do AP atualizado")
+    }
+
     /**
      * Restarts the daemon process. The GUI keeps running: only the loopback
      * service goes away for a few seconds, and [refresh] reconnects on its own.
@@ -300,8 +318,10 @@ class SyncUiState(
     fun setTransport(id: String, enabled: Boolean) = runAction {
         val body = when (id) {
             "lan" -> TransportsUpdateRequest(lan = enabled)
+            "sync_p2p_lan" -> TransportsUpdateRequest(sync_p2p_lan = enabled)
             "ap_host" -> TransportsUpdateRequest(ap_host = enabled)
             "ap_join" -> TransportsUpdateRequest(ap_join = enabled)
+            "sync_p2p_ap" -> TransportsUpdateRequest(sync_p2p_ap = enabled)
             "hub_wifi" -> TransportsUpdateRequest(hub_wifi = enabled)
             "hub_cellular" -> TransportsUpdateRequest(hub_cellular = enabled)
             "p2p_remote" -> TransportsUpdateRequest(p2p_remote = enabled)

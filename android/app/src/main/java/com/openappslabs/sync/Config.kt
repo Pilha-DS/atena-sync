@@ -69,7 +69,11 @@ data class Config(
      * hub while old clients exist. The universal app streams have their own
      * hub lane and do not depend on this flag.
      */
-    val legacyHub: Boolean = true
+    val legacyHub: Boolean = true,
+    /** Wi-Fi/LAN only by default; mobile/metered require explicit opt-in. */
+    val allowMobileData: Boolean = false,
+    val allowMetered: Boolean = false,
+    val allowUnknown: Boolean = false
 ) {
     val databaseFile: Path get() = dataDir.resolve("atena-sync.db")
 

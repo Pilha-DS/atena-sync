@@ -20,29 +20,33 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.openappslabs.sync.ui.LinkDto
 import com.openappslabs.sync.ui.SettingsRoute
 import com.openappslabs.sync.ui.SyncUiState
-import com.openappslabs.sync.ui.TransportDto
+import com.openappslabs.sync.ui.TransportUiCatalog
+import com.openappslabs.sync.ui.TransportUiEntry
+import com.openappslabs.sync.ui.TransportUiStatus
 import com.openappslabs.sync.ui.components.AtButton
 import com.openappslabs.sync.ui.components.AtCard
 import com.openappslabs.sync.ui.components.AtIconButton
 import com.openappslabs.sync.ui.components.AtIcons
 import com.openappslabs.sync.ui.components.AtTextField
 import com.openappslabs.sync.ui.components.CardDivider
+import com.openappslabs.sync.ui.components.IconBadge
 import com.openappslabs.sync.ui.components.ScreenScaffold
 import com.openappslabs.sync.ui.components.SectionHeader
 import com.openappslabs.sync.ui.components.SettingRow
 import com.openappslabs.sync.ui.components.StatusPill
 import com.openappslabs.sync.ui.components.Tone
 import com.openappslabs.sync.ui.components.ToggleRow
+import com.openappslabs.sync.ui.humanMethod
 import com.openappslabs.sync.ui.humanNetwork
 import com.openappslabs.sync.ui.humanRate
-import com.openappslabs.sync.ui.humanReason
-import com.openappslabs.sync.ui.humanTransport
-import com.openappslabs.sync.ui.transportDescription
 import com.openappslabs.sync.ui.theme.Atena
 import com.openappslabs.sync.ui.theme.Spacing
+import com.openappslabs.sync.ui.transportUiStatus
 import kotlinx.coroutines.launch
 
 @Composable
@@ -60,43 +64,74 @@ fun TransportsScreen(state: SyncUiState) {
     ) {
         item("intro") {
             Text(
-                "Habilitar um transporte não significa que ele está conectado: o daemon escolhe a melhor rota " +
-                    "disponível para cada dispositivo. Prioridades e pesos não são alterados por esta tela.",
+                "Os transportes aparecem separados por rede (LAN, AP, Internet, Wi-Fi Direct, Bluetooth) e, " +
+                    "dentro de cada rede, pelo modo de conexão (P2P, Cliente/Servidor, HUB). " +
+                    "Habilitar não significa conectado: o daemon escolhe a melhor rota disponível para cada dispositivo.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textMuted
             )
         }
 
-        item("list") {
-            AtCard(Modifier.fillMaxWidth(), padding = 0.dp) {
-                val transports = state.transports.transports
-                if (transports.isEmpty()) {
+        val transports = state.transports.transports
+        if (transports.isEmpty()) {
+            item("list") {
+                AtCard(Modifier.fillMaxWidth()) {
                     Text(
                         "Carregando transportes…",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = colors.textMuted,
-                        modifier = Modifier.padding(Spacing.lg)
+                        color = colors.textMuted
                     )
-                } else {
-                    transports.forEachIndexed { index, transport ->
-                        if (index > 0) CardDivider()
-                        val (label, tone) = transportStatus(transport)
-                        ToggleRow(
-                            title = humanTransport(transport.id),
-                            description = buildString {
-                                append(transportDescription(transport.id))
-                                if (transport.enabled && !transport.available && transport.implemented) {
-                                    append(" · ")
-                                    append(humanReason(transport.reason))
-                                }
-                            },
-                            checked = transport.enabled,
-                            onCheckedChange = { state.setTransport(transport.id, it) },
-                            enabled = transport.implemented && !state.busy,
-                            icon = transportIcon(transport.id),
-                            statusLabel = label,
-                            statusTone = tone
-                        )
+                }
+            }
+        } else {
+            TransportUiCatalog.groups.forEach { group ->
+                item("group-${group.mediumId}-header") {
+                    SectionHeader(
+                        group.title,
+                        group.description,
+                        Modifier.padding(top = Spacing.md)
+                    )
+                }
+                item("group-${group.mediumId}") {
+                    AtCard(Modifier.fillMaxWidth(), padding = 0.dp) {
+                        group.entries.forEachIndexed { index, entry ->
+                            if (index > 0) CardDivider()
+                            val dto = entry.toggleId?.let { toggle ->
+                                transports.firstOrNull { it.id == toggle }
+                            }
+                            val links = linksFor(entry, state.status.links)
+                            val preferred = state.status.preferredLink
+                            val linkInUse = preferred != null &&
+                                links.any { it.available && it.id == preferred }
+                            val code = transportUiStatus(
+                                entry = entry,
+                                daemonImplemented = dto?.implemented,
+                                enabled = dto?.enabled,
+                                available = dto?.available,
+                                reason = dto?.reason,
+                                hasAvailableLink = links.any { it.available },
+                                linkInUse = linkInUse
+                            )
+                            if (entry.toggleId == null) {
+                                InformationalTransportRow(
+                                    entry = entry,
+                                    statusLabel = TransportUiStatus.label(code),
+                                    statusTone = transportTone(code)
+                                )
+                            } else {
+                                val toggleId = entry.toggleId
+                                ToggleRow(
+                                    title = entry.title,
+                                    description = entry.description,
+                                    checked = dto?.enabled == true,
+                                    onCheckedChange = { state.setTransport(toggleId, it) },
+                                    enabled = entry.implemented && (dto?.implemented ?: true) && !state.busy,
+                                    icon = transportIcon(entry.id),
+                                    statusLabel = TransportUiStatus.label(code),
+                                    statusTone = transportTone(code)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -192,7 +227,7 @@ fun TransportsScreen(state: SyncUiState) {
                                     buildString {
                                         if (plan.selected != null) {
                                             append("Rota: ")
-                                            append(plan.selected)
+                                            append(humanMethod(plan.selected))
                                             choice?.label?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
                                             choice?.interfaceName?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
                                             choice?.latencyMs?.let { append(" · $it ms") }
@@ -221,20 +256,57 @@ fun TransportsScreen(state: SyncUiState) {
     }
 }
 
-private fun transportStatus(transport: TransportDto): Pair<String, Tone> = when {
-    !transport.implemented -> "Não implementado" to Tone.Neutral
-    !transport.enabled -> "Desabilitado" to Tone.Neutral
-    transport.available -> "Disponível" to Tone.Success
-    else -> "Indisponível" to Tone.Warning
+private fun linksFor(entry: TransportUiEntry, links: List<LinkDto>): List<LinkDto> =
+    links.filter { entry.matchesLink(it.kind, it.method) }
+
+private fun transportTone(code: String): Tone = when (code) {
+    TransportUiStatus.IN_USE, TransportUiStatus.AVAILABLE -> Tone.Accent
+    TransportUiStatus.CONNECTED -> Tone.Success
+    TransportUiStatus.DISABLED,
+    TransportUiStatus.NOT_IMPLEMENTED,
+    TransportUiStatus.NOT_AVAILABLE -> Tone.Neutral
+    else -> Tone.Warning
 }
 
 private fun transportIcon(id: String) = when (id) {
-    "lan" -> AtIcons.Lan
-    "ap_host", "ap_join" -> AtIcons.Wifi
-    "hub_wifi" -> AtIcons.Server
+    "lan", "sync_p2p_lan" -> AtIcons.Lan
+    "ap_host", "ap_join", "sync_p2p_ap" -> AtIcons.Wifi
+    "hub_wifi", "internet_client" -> AtIcons.Server
     "hub_cellular" -> AtIcons.Phone
     "p2p_remote" -> AtIcons.Link
     "wifi_direct" -> AtIcons.Wifi
     "bluetooth" -> AtIcons.Link
     else -> AtIcons.Lan
+}
+
+@Composable
+private fun InformationalTransportRow(
+    entry: TransportUiEntry,
+    statusLabel: String,
+    statusTone: Tone
+) {
+    val colors = Atena.colors
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = Spacing.lg, vertical = Spacing.md),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.md)
+    ) {
+        IconBadge(transportIcon(entry.id), tone = Tone.Neutral, size = 36.dp)
+        Column(Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(entry.title, style = MaterialTheme.typography.titleMedium, color = colors.text)
+                StatusPill(statusLabel, statusTone)
+            }
+            Text(
+                entry.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
 }

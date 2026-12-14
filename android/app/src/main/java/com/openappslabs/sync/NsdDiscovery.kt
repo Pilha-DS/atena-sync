@@ -100,7 +100,7 @@ class NsdDiscovery(
             val peerId = serviceInfo.attributes["deviceId"]?.toString(Charsets.UTF_8) ?: return
             if (peerId == deviceId) return
             peers.remove(peerId)
-            connections.remove(ConnectionManager.lanId(peerId))
+            connections.removeLanPeer(peerId)
         }
     }
 
@@ -160,17 +160,12 @@ class NsdDiscovery(
             port = port
         )
         peers.upsert(peer)
-        connections.upsert(
-            LinkCandidate(
-                id = ConnectionManager.lanId(peerId),
-                kind = LinkKind.LAN,
-                available = true,
-                label = name,
-                peerHost = host,
-                peerPort = port,
-                peerDeviceId = peerId,
-                batteryImpact = 5
-            )
+        connections.upsertLanPeer(
+            peerDeviceId = peerId,
+            host = host,
+            port = port,
+            label = name,
+            batteryImpact = 5
         )
         onDiscovered?.invoke(peer)
         Log.i(TAG, "peer found: $name at $host:$port")

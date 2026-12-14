@@ -21,6 +21,7 @@ import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSuggestion
 import android.os.Build
 import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Registers the peer's private AP as a Wi-Fi suggestion, so Android joins it
@@ -33,6 +34,9 @@ import android.util.Log
 object ApSuggestion {
 
     private const val TAG = "AtenaSuggestion"
+
+    /** Credentials last accepted per SSID, so removal matches the exact suggestion. */
+    private val suggested = ConcurrentHashMap<String, ApCredentials>()
 
     data class Result(val ok: Boolean, val message: String)
 
@@ -63,8 +67,10 @@ object ApSuggestion {
             .getOrElse { return Result(false, "falha ao registrar: ${it.message}") }
 
         return when (status) {
-            WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS ->
+            WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS -> {
+                suggested[credentials.ssid] = credentials
                 Result(true, "rede ${credentials.ssid} registrada — autorize na notificação do sistema")
+            }
 
             WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_EXCEEDS_MAX_PER_APP ->
                 Result(false, "limite de redes sugeridas atingido")
@@ -72,14 +78,43 @@ object ApSuggestion {
             WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_APP_DISALLOWED ->
                 Result(false, "o sistema não permite sugestões deste app")
 
-            WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE ->
+            WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE -> {
+                suggested[credentials.ssid] = credentials
                 Result(true, "rede já registrada")
+            }
 
             else -> Result(false, "código $status")
         }
     }
 
+    /** Removes every suggestion this app registered (survives process restart). */
+    fun clearAll(context: Context): Result {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return Result(false, "precisa Android 10 ou superior")
+        }
+        val wifi = context.applicationContext
+            .getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return Result(false, "Wi‑Fi indisponível")
+        val current = runCatching { wifi.networkSuggestions }.getOrNull().orEmpty()
+        if (current.isEmpty()) {
+            suggested.clear()
+            return Result(true, "nenhuma sugestão registrada")
+        }
+        val status = runCatching { wifi.removeNetworkSuggestions(current) }
+            .getOrElse { return Result(false, "falha ao remover: ${it.message}") }
+        if (status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) suggested.clear()
+        return Result(
+            status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS,
+            if (status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) "sugestões removidas" else "código $status"
+        )
+    }
+
     fun forget(context: Context, ssid: String): Result {
+        val credentials = suggested[ssid] ?: ApCredentials(ssid, "00000000")
+        return forget(context, credentials)
+    }
+
+    fun forget(context: Context, credentials: ApCredentials): Result {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return Result(false, "precisa Android 10 ou superior")
         }
@@ -88,12 +123,16 @@ object ApSuggestion {
             ?: return Result(false, "Wi‑Fi indisponível")
         val suggestion = runCatching {
             WifiNetworkSuggestion.Builder()
-                .setSsid(ssid)
-                .setWpa3Passphrase("00000000")
+                .setSsid(credentials.ssid)
+                .setWpa3Passphrase(credentials.psk)
+                .setIsHiddenSsid(credentials.hidden)
                 .build()
         }.getOrNull() ?: return Result(false, "SSID inválido")
         val status = runCatching { wifi.removeNetworkSuggestions(listOf(suggestion)) }
             .getOrElse { return Result(false, "falha ao remover: ${it.message}") }
+        if (status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) {
+            suggested.remove(credentials.ssid)
+        }
         return Result(
             status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS,
             if (status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) "sugestão removida" else "código $status"

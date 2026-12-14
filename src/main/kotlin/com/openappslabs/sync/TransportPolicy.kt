@@ -29,12 +29,17 @@ import java.util.concurrent.ConcurrentHashMap
  * off (opt-in: it costs energy and drops the current Wi‑Fi on some drivers);
  * joining a peer's AP on; Wi‑Fi Direct / Bluetooth off (not implemented yet).
  */
-class TransportPolicy {
+class TransportPolicy(private val platformHostsPc: Boolean = true) {
+
+    /** True on the Linux desktop (PC); false on Android (phone). */
+    val hostsPcByDefault: Boolean get() = platformHostsPc
 
     private val enabled = ConcurrentHashMap<String, Boolean>().apply {
         put(ID_LAN, true)
+        put(ID_SYNC_P2P_LAN, true)
         put(ID_AP_HOST, false)
         put(ID_AP_JOIN, true)
+        put(ID_SYNC_P2P_AP, true)
         put(ID_HUB_WIFI, true)
         put(ID_HUB_CELLULAR, false)
         put(ID_P2P_REMOTE, true)
@@ -45,6 +50,34 @@ class TransportPolicy {
     /** Scoring table, swapped atomically so a round always sees one snapshot. */
     @Volatile
     private var weightsValue: TransportWeights = TransportWeights()
+
+    /** User override for the AP role: auto (follow toggles), host or join. */
+    @Volatile
+    private var apRoleOverride: String = ApAuto.ROLE_AUTO
+
+    /** Host allowed by the role override, falling back to the transport toggle. */
+    fun apHostAllowed(): Boolean = when (apRoleOverride) {
+        ApAuto.ROLE_HOST -> true
+        ApAuto.ROLE_JOIN -> false
+        else -> enabled[ID_AP_HOST] == true
+    }
+
+    /** Join allowed by the role override, falling back to the transport toggle. */
+    fun apJoinAllowed(): Boolean = when (apRoleOverride) {
+        ApAuto.ROLE_JOIN -> true
+        ApAuto.ROLE_HOST -> false
+        else -> enabled[ID_AP_JOIN] == true
+    }
+
+    fun apRoleMode(): String = apRoleOverride
+
+    /** Concrete role for the next auto-connect tick, or null when both are off. */
+    fun apEffectiveRole(): String? = ApAuto.effectiveRole(
+        mode = apRoleOverride,
+        hostEnabled = enabled[ID_AP_HOST] == true,
+        joinEnabled = enabled[ID_AP_JOIN] == true,
+        platformDefaultHost = platformHostsPc
+    )
 
     fun weights(): TransportWeights = weightsValue
 
@@ -78,12 +111,29 @@ class TransportPolicy {
     /** Per-lane toggle, finer than the link kind (AP host vs AP client). */
     fun isEnabled(method: TransportMethod): Boolean = when (method) {
         TransportMethod.P2P_LAN, TransportMethod.CLIENT_LAN -> enabled[ID_LAN] == true
-        TransportMethod.P2P_AP_PC_HOST, TransportMethod.CLIENT_AP_PC_HOST -> enabled[ID_AP_HOST] == true
-        TransportMethod.P2P_AP_PHONE_HOST, TransportMethod.CLIENT_AP_PHONE_HOST -> enabled[ID_AP_JOIN] == true
+        // AP methods are named after who hosts the AP. The role toggle that
+        // allows the lane depends on which platform is this device: on the PC
+        // "pc_host" means we host, on Android it means we joined the PC's AP.
+        TransportMethod.P2P_AP_PC_HOST, TransportMethod.CLIENT_AP_PC_HOST ->
+            if (platformHostsPc) apHostAllowed() else apJoinAllowed()
+        TransportMethod.P2P_AP_PHONE_HOST, TransportMethod.CLIENT_AP_PHONE_HOST ->
+            if (platformHostsPc) apJoinAllowed() else apHostAllowed()
+        TransportMethod.SYNC_P2P_LAN -> enabled[ID_SYNC_P2P_LAN] == true
+        TransportMethod.SYNC_P2P_AP_PC_HOST ->
+            enabled[ID_SYNC_P2P_AP] == true &&
+                (if (platformHostsPc) apHostAllowed() else apJoinAllowed())
+        TransportMethod.SYNC_P2P_AP_PHONE_HOST ->
+            enabled[ID_SYNC_P2P_AP] == true &&
+                (if (platformHostsPc) apJoinAllowed() else apHostAllowed())
         TransportMethod.P2P_REMOTE -> enabled[ID_P2P_REMOTE] == true
         TransportMethod.HUB -> enabled[ID_HUB_WIFI] == true || enabled[ID_HUB_CELLULAR] == true
         TransportMethod.WIFI_DIRECT -> enabled[ID_WIFI_DIRECT] == true
         TransportMethod.BLUETOOTH -> enabled[ID_BLUETOOTH] == true
+    }
+
+    /** Explicit role override wins over the host/join toggles without erasing them. */
+    fun applyApRoleOverride(role: String) {
+        apRoleOverride = ApAuto.normalizeRole(role)
     }
 
     fun isEnabled(id: String): Boolean = enabled[normalizeId(id)] == true
@@ -112,6 +162,7 @@ class TransportPolicy {
     }
 
     fun loadFromDatabase(database: Database) {
+        applyApRoleOverride(database.apRoleMode())
         val raw = database.transportFlags() ?: return
         val parts = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
         if (parts.isEmpty()) return
@@ -129,6 +180,41 @@ class TransportPolicy {
         database.setTransportFlags(csv)
     }
 
+    private val hostMethods: Set<TransportMethod>
+        get() = if (platformHostsPc) {
+            setOf(
+                TransportMethod.P2P_AP_PC_HOST,
+                TransportMethod.CLIENT_AP_PC_HOST,
+                TransportMethod.SYNC_P2P_AP_PC_HOST
+            )
+        } else {
+            setOf(
+                TransportMethod.P2P_AP_PHONE_HOST,
+                TransportMethod.CLIENT_AP_PHONE_HOST,
+                TransportMethod.SYNC_P2P_AP_PHONE_HOST
+            )
+        }
+
+    private val joinMethods: Set<TransportMethod>
+        get() = if (platformHostsPc) {
+            setOf(
+                TransportMethod.P2P_AP_PHONE_HOST,
+                TransportMethod.CLIENT_AP_PHONE_HOST,
+                TransportMethod.SYNC_P2P_AP_PHONE_HOST
+            )
+        } else {
+            setOf(
+                TransportMethod.P2P_AP_PC_HOST,
+                TransportMethod.CLIENT_AP_PC_HOST,
+                TransportMethod.SYNC_P2P_AP_PC_HOST
+            )
+        }
+
+    private val syncP2pApMethods: Set<TransportMethod> = setOf(
+        TransportMethod.SYNC_P2P_AP_PC_HOST,
+        TransportMethod.SYNC_P2P_AP_PHONE_HOST
+    )
+
     fun toDtoList(
         connections: ConnectionManager,
         hubConfigured: Boolean,
@@ -136,7 +222,11 @@ class TransportPolicy {
     ): List<TransportDto> {
         return TRANSPORT_IDS.map { id ->
             val kind = idToKind(id)
-            val enabledFlag = enabled[id] == true
+            val enabledFlag = when (id) {
+                ID_AP_HOST -> apHostAllowed()
+                ID_AP_JOIN -> apJoinAllowed()
+                else -> enabled[id] == true
+            }
             val implemented = id in IMPLEMENTED_IDS
             val (available, reason) = when {
                 !implemented -> false to "not_implemented"
@@ -145,17 +235,28 @@ class TransportPolicy {
                     val hasPeer = connections.all().any { it.kind == LinkKind.LAN && it.available }
                     if (hasPeer) true to "ok" else false to "no_peers"
                 }
+                id == ID_SYNC_P2P_LAN -> {
+                    val hasPeer = connections.all().any {
+                        it.kind == LinkKind.LAN && it.available &&
+                            it.method == TransportMethod.SYNC_P2P_LAN
+                    }
+                    if (hasPeer) true to "ok" else false to "no_peers"
+                }
+                id == ID_SYNC_P2P_AP -> {
+                    val active = connections.all().any {
+                        it.kind == LinkKind.AP && it.available && it.method in syncP2pApMethods
+                    }
+                    if (active) true to "ok" else false to "ap_down"
+                }
                 id == ID_AP_HOST -> {
                     val active = connections.all().any {
-                        it.kind == LinkKind.AP && it.available &&
-                            (it.transport == TransportMethod.CLIENT_AP_PC_HOST || it.transport == null)
+                        it.kind == LinkKind.AP && it.available && it.method in hostMethods
                     }
                     if (active) true to "ok" else false to "ap_down"
                 }
                 id == ID_AP_JOIN -> {
                     val active = connections.all().any {
-                        it.kind == LinkKind.AP && it.available &&
-                            it.transport == TransportMethod.CLIENT_AP_PHONE_HOST
+                        it.kind == LinkKind.AP && it.available && it.method in joinMethods
                     }
                     if (active) true to "ok" else false to "ap_down"
                 }
@@ -176,21 +277,29 @@ class TransportPolicy {
                 }
                 else -> false to "not_implemented"
             }
+            val spec = TransportCatalog.entryForId(id)
             TransportDto(
                 id = id,
                 enabled = enabledFlag,
                 available = available && enabledFlag,
                 reason = reason,
                 implemented = implemented,
-                legacy = id == ID_HUB_WIFI || id == ID_HUB_CELLULAR
+                legacy = id == ID_HUB_WIFI || id == ID_HUB_CELLULAR,
+                medium = spec?.medium?.id.orEmpty(),
+                role = spec?.role?.id.orEmpty(),
+                mediumLabel = spec?.medium?.label.orEmpty(),
+                roleLabel = spec?.role?.label.orEmpty(),
+                label = spec?.label ?: id
             )
         }
     }
 
     companion object {
         const val ID_LAN = "lan"
+        const val ID_SYNC_P2P_LAN = "sync_p2p_lan"
         const val ID_AP_HOST = "ap_host"
         const val ID_AP_JOIN = "ap_join"
+        const val ID_SYNC_P2P_AP = "sync_p2p_ap"
         const val ID_HUB_WIFI = "hub_wifi"
         const val ID_HUB_CELLULAR = "hub_cellular"
         const val ID_P2P_REMOTE = "p2p_remote"
@@ -198,12 +307,13 @@ class TransportPolicy {
         const val ID_BLUETOOTH = "bluetooth"
 
         val TRANSPORT_IDS = listOf(
-            ID_LAN, ID_AP_HOST, ID_AP_JOIN, ID_HUB_WIFI, ID_HUB_CELLULAR,
-            ID_P2P_REMOTE, ID_WIFI_DIRECT, ID_BLUETOOTH
+            ID_LAN, ID_SYNC_P2P_LAN, ID_AP_HOST, ID_AP_JOIN, ID_SYNC_P2P_AP,
+            ID_HUB_WIFI, ID_HUB_CELLULAR, ID_P2P_REMOTE, ID_WIFI_DIRECT, ID_BLUETOOTH
         )
 
         private val IMPLEMENTED_IDS = setOf(
-            ID_LAN, ID_AP_HOST, ID_AP_JOIN, ID_HUB_WIFI, ID_HUB_CELLULAR, ID_P2P_REMOTE
+            ID_LAN, ID_SYNC_P2P_LAN, ID_AP_HOST, ID_AP_JOIN, ID_SYNC_P2P_AP,
+            ID_HUB_WIFI, ID_HUB_CELLULAR, ID_P2P_REMOTE
         )
 
         fun normalizeId(raw: String): String? {
@@ -212,8 +322,8 @@ class TransportPolicy {
         }
 
         fun idToKind(id: String): LinkKind? = when (id) {
-            ID_LAN -> LinkKind.LAN
-            ID_AP_HOST, ID_AP_JOIN -> LinkKind.AP
+            ID_LAN, ID_SYNC_P2P_LAN -> LinkKind.LAN
+            ID_AP_HOST, ID_AP_JOIN, ID_SYNC_P2P_AP -> LinkKind.AP
             ID_HUB_WIFI -> LinkKind.HUB_WIFI
             ID_HUB_CELLULAR -> LinkKind.HUB_CELLULAR
             ID_P2P_REMOTE -> LinkKind.HUB_WIFI

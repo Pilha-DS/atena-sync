@@ -276,6 +276,91 @@ class ConnectionManager(
         links.remove(id)
     }
 
+    /** Registers both the Cliente/Servidor and the Sync P2P lane for a LAN peer. */
+    fun upsertLanPeer(
+        peerDeviceId: String,
+        host: String,
+        port: Int,
+        label: String,
+        batteryImpact: Int = 5
+    ) {
+        upsert(
+            LinkCandidate(
+                id = lanId(peerDeviceId),
+                kind = LinkKind.LAN,
+                available = true,
+                label = label,
+                peerHost = host,
+                peerPort = port,
+                peerDeviceId = peerDeviceId,
+                batteryImpact = batteryImpact
+            )
+        )
+        upsert(
+            LinkCandidate(
+                id = p2pLanId(peerDeviceId),
+                kind = LinkKind.LAN,
+                available = true,
+                label = label,
+                peerHost = host,
+                peerPort = port,
+                peerDeviceId = peerDeviceId,
+                transport = TransportMethod.SYNC_P2P_LAN,
+                batteryImpact = batteryImpact
+            )
+        )
+    }
+
+    /** Registers both the Cliente/Servidor and the Sync P2P lane for an AP peer. */
+    fun upsertApPeer(
+        peerDeviceId: String,
+        host: String,
+        port: Int,
+        label: String,
+        clientLane: TransportMethod,
+        p2pLane: TransportMethod,
+        batteryImpact: Int = 3
+    ) {
+        upsert(
+            LinkCandidate(
+                id = apId(peerDeviceId),
+                kind = LinkKind.AP,
+                available = true,
+                label = label,
+                peerHost = host,
+                peerPort = port,
+                peerDeviceId = peerDeviceId,
+                batteryImpact = batteryImpact,
+                transport = clientLane,
+                losesWifi = false
+            )
+        )
+        upsert(
+            LinkCandidate(
+                id = p2pApId(peerDeviceId),
+                kind = LinkKind.AP,
+                available = true,
+                label = label,
+                peerHost = host,
+                peerPort = port,
+                peerDeviceId = peerDeviceId,
+                batteryImpact = batteryImpact,
+                transport = p2pLane,
+                losesWifi = false
+            )
+        )
+    }
+
+    fun removeLanPeer(peerDeviceId: String) {
+        remove(lanId(peerDeviceId))
+        remove(p2pLanId(peerDeviceId))
+    }
+
+    fun removeApPeer(peerDeviceId: String) {
+        remove(apId(peerDeviceId))
+        remove(p2pApId(peerDeviceId))
+    }
+
     fun recordSuccess(id: String, latencyMs: Long?) {
         links.computeIfPresent(id) { _, current ->
             selector.reportSuccess(current.peerDeviceId ?: HUB_GROUP, current.method)
@@ -515,6 +600,8 @@ class ConnectionManager(
 
         fun lanId(peerDeviceId: String) = "lan:$peerDeviceId"
         fun apId(peerDeviceId: String) = "ap:$peerDeviceId"
+        fun p2pLanId(peerDeviceId: String) = "sync_p2p_lan:$peerDeviceId"
+        fun p2pApId(peerDeviceId: String) = "sync_p2p_ap:$peerDeviceId"
         const val HUB_WIFI_ID = "hub_wifi"
         const val HUB_CELLULAR_ID = "hub_cellular"
 

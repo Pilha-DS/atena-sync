@@ -130,7 +130,7 @@ fun DashboardScreen(state: SyncUiState) {
                                 LabelValue("Rede", humanNetwork(state.status.network))
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                                LabelValue("Transporte", state.primaryLink?.let { humanLane(it.kind) } ?: "—")
+                                LabelValue("Transporte", state.primaryLink?.let { humanLane(it) } ?: "—")
                                 LabelValue("Última sincronização", fmtRelative(state.lastSyncAt))
                             }
                         }
@@ -138,7 +138,7 @@ fun DashboardScreen(state: SyncUiState) {
                         Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
                             LabelValue("Serviço local", if (serviceOk) "Em execução" else "Indisponível")
                             LabelValue("Rede", humanNetwork(state.status.network))
-                            LabelValue("Transporte", state.primaryLink?.let { humanLane(it.kind) } ?: "—")
+                            LabelValue("Transporte", state.primaryLink?.let { humanLane(it) } ?: "—")
                             LabelValue("Última sincronização", fmtRelative(state.lastSyncAt))
                         }
                     }

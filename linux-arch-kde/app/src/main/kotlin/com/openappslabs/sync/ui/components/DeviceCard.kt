@@ -74,7 +74,7 @@ fun DeviceCard(
                         append(deviceKindLabel(peer.deviceName))
                         if (online && link != null) {
                             append(" · ")
-                            append(humanLane(link.kind))
+                            append(humanLane(link))
                         }
                     },
                     style = MaterialTheme.typography.bodySmall,

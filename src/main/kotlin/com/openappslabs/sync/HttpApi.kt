@@ -84,15 +84,16 @@ fun Application.configureSyncApi(
 
     /**
      * Best evidence per lane across every destination. The status page shows
-     * all ten methods even when a device is not a candidate: "not_eligible"
-     * with a reason is more useful than hiding the row.
+     * every Sync-owned method even when a device is not a candidate:
+     * "not_eligible" with a reason is more useful than hiding the row. The
+     * SDK's embedded P2P methods belong to the apps, not to this daemon.
      */
     fun methodDtos(): List<TransportMethodDto> {
         val best = connections.plans()
             .flatMap { it.candidates }
             .groupBy { it.method }
             .mapValues { (_, choices) -> choices.firstOrNull { it.eligible } ?: choices.first() }
-        return TransportMethod.entries.map { method ->
+        return TransportMethod.entries.filterNot { it.isPeerToPeer }.map { method ->
             val choice = best[method.id]
             TransportMethodDto(
                 method = method.id,
@@ -102,7 +103,12 @@ fun Application.configureSyncApi(
                 reason = choice?.blockers?.firstOrNull()
                     ?: if (choice?.eligible == true) "ok" else "not_eligible",
                 implemented = method != TransportMethod.WIFI_DIRECT &&
-                    method != TransportMethod.BLUETOOTH
+                    method != TransportMethod.BLUETOOTH,
+                medium = method.medium.id,
+                role = method.role.id,
+                mediumLabel = method.medium.label,
+                roleLabel = method.role.label,
+                label = method.displayLabel
             )
         }
     }
@@ -394,8 +400,10 @@ fun Application.configureSyncApi(
             connections.policy().apply(
                 mapOf(
                     TransportPolicy.ID_LAN to body.lan,
+                    TransportPolicy.ID_SYNC_P2P_LAN to body.sync_p2p_lan,
                     TransportPolicy.ID_AP_HOST to body.ap_host,
                     TransportPolicy.ID_AP_JOIN to body.ap_join,
+                    TransportPolicy.ID_SYNC_P2P_AP to body.sync_p2p_ap,
                     TransportPolicy.ID_HUB_WIFI to body.hub_wifi,
                     TransportPolicy.ID_HUB_CELLULAR to body.hub_cellular,
                     TransportPolicy.ID_P2P_REMOTE to body.p2p_remote,
@@ -469,23 +477,58 @@ fun Application.configureSyncApi(
             )
         }
 
+        get("/v1/ap/settings") {
+            val onLoopback = call.request.local.remoteHost in LOOPBACK_HOSTS
+            if (!onLoopback && !authorize(call, database)) return@get
+            call.respond(
+                ApSettingsResponse(
+                    autoConnect = database.apAutoConnect(),
+                    role = database.apRoleMode(),
+                    effectiveRole = connections.policy().apEffectiveRole().orEmpty()
+                )
+            )
+        }
+
+        put("/v1/ap/settings") {
+            if (call.request.local.remoteHost !in LOOPBACK_HOSTS) {
+                call.respond(HttpStatusCode.Forbidden, ErrorResponse("ap settings only on loopback"))
+                return@put
+            }
+            val body = call.receive<ApSettingsRequest>()
+            body.auto_connect?.let { database.setApAutoConnect(it) }
+            body.role?.let { database.setApRoleMode(it) }
+            connections.policy().applyApRoleOverride(database.apRoleMode())
+            call.respond(
+                ApSettingsResponse(
+                    autoConnect = database.apAutoConnect(),
+                    role = database.apRoleMode(),
+                    effectiveRole = connections.policy().apEffectiveRole().orEmpty(),
+                    message = "Configuração de AP salva"
+                )
+            )
+        }
+
         // Credentials for the daemon-hosted private AP. Derived from the
         // pairing token + the two device ids, so both sides agree without
-        // typing a password. The PSK only leaves the daemon over loopback.
+        // typing a password. Authenticated peers may read the PSK so they can
+        // join in the reverse direction (PC joining a phone-hosted AP).
         get("/v1/ap") {
             val onLoopback = call.request.local.remoteHost in LOOPBACK_HOSTS
             if (!onLoopback && !authorize(call, database)) return@get
             val peerId = call.request.queryParameters["peer"].orEmpty()
             val creds = ApIdentity.derive(database.authToken(), database.deviceId(), peerId)
             val status = apManager?.status()
+            val hosted = status != null && status.active &&
+                status.role == ApManager.ROLE_HOST && status.ssid.isNotBlank()
+            val ssid = if (hosted) status!!.ssid else creds.ssid
             val host = status?.host?.takeIf { it.isNotBlank() } ?: ApManager.hostAddress()
             call.respond(
                 ApInfoResponse(
                     implemented = apManager != null,
                     active = status?.active ?: false,
                     role = status?.role ?: ApManager.ROLE_NONE,
-                    ssid = creds.ssid,
-                    psk = if (onLoopback) creds.psk else "",
+                    ssid = ssid,
+                    psk = creds.psk,
                     hidden = creds.hidden,
                     host = host,
                     port = config.lanPort,

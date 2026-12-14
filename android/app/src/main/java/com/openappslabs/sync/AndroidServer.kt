@@ -18,7 +18,10 @@ package com.openappslabs.sync
 
 import android.content.Context
 import android.util.Log
+import com.openappslabs.atena.sdk.android.AndroidNetworkFacts
 import com.openappslabs.atena.sdk.hub.HubRendezvousClient
+import com.openappslabs.atena.sdk.network.NetworkGate
+import com.openappslabs.atena.sdk.network.NetworkPolicy
 import com.openappslabs.atena.sdk.transport.RemotePeerTransport
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
@@ -39,6 +42,8 @@ class AndroidServer(private val context: Context) : AutoCloseable {
     private var peerProbe: PeerProbe? = null
     private var apPeers: ApPeerProbe? = null
     private var apManager: ApManager? = null
+    private var apAuto: ApAutoConnect? = null
+    private var transportPolicy: TransportPolicy? = null
     private var remoteAgent: RemotePeerAgent? = null
     private var connections: ConnectionManager? = null
     private var nsd: NsdDiscovery? = null
@@ -71,6 +76,8 @@ class AndroidServer(private val context: Context) : AutoCloseable {
     fun notifications(): NotificationService? = notificationService
     fun notificationSync(): NotificationSync? = notificationSync
     fun blobs(): BlobStore? = blobStore
+    fun apManager(): ApManager? = apManager
+    fun policy(): TransportPolicy? = transportPolicy
 
     /** Re-registers the screenshot watcher after the media permission is granted. */
     fun onPermissionsChanged() {
@@ -114,8 +121,9 @@ class AndroidServer(private val context: Context) : AutoCloseable {
         database = db
         this.config = config
 
-        val policy = TransportPolicy()
+        val policy = TransportPolicy(platformHostsPc = false)
         policy.loadFromDatabase(db)
+        transportPolicy = policy
         val syncService = SyncService(db)
         val agendaSyncService = AgendaSyncService(db)
         val agendaTimersSyncService = AgendaTimersSyncService(db)
@@ -227,6 +235,12 @@ class AndroidServer(private val context: Context) : AutoCloseable {
         // Universal streams (Atena Protocol v1): local replica + peer loop.
         // Independent of the hub, the same as on the desktop daemon.
         val sharedActivity = SyncActivity()
+        val networkPolicy = NetworkPolicy(
+            allowMobileData = config.allowMobileData,
+            allowMetered = config.allowMetered,
+            allowUnknown = config.allowUnknown
+        )
+        val networkGate = NetworkGate(policy = { networkPolicy }, facts = AndroidNetworkFacts(context))
         val appStreamStore = AppStreamStore(db, config.maxSnapshotBytes) { db.deviceId() }
         // Remote P2P is only a candidate when the hub is configured: it is the
         // rendezvous point and the relay of last resort. Same rule as the
@@ -235,7 +249,11 @@ class AndroidServer(private val context: Context) : AutoCloseable {
             val url = db.hubUrl()
             val token = db.hubToken()
             if (url.isNullOrBlank() || token.isNullOrBlank()) null
-            else HubRendezvousClient(baseUrl = url, token = { db.hubToken().orEmpty() })
+            else HubRendezvousClient(
+                baseUrl = url,
+                token = { db.hubToken().orEmpty() },
+                networkGate = networkGate
+            )
         }
         val remoteTransport = hubRendezvous?.let { hub ->
             RemotePeerTransport(
@@ -255,7 +273,8 @@ class AndroidServer(private val context: Context) : AutoCloseable {
                 ApAppTransport(client) { db.authToken() },
                 remoteTransport
             ),
-            activity = sharedActivity
+            activity = sharedActivity,
+            networkGate = networkGate
         )
         // Universal streams over the hub: the same replica, so a device that is
         // away from the LAN still converges. Configured once here, never in the
@@ -270,7 +289,8 @@ class AndroidServer(private val context: Context) : AutoCloseable {
                     hubToken = { db.hubToken() }
                 )
             ),
-            activity = sharedActivity
+            activity = sharedActivity,
+            networkGate = networkGate
         )
         val peerProbe = PeerProbe(
             deviceId = { db.deviceId() },
@@ -286,16 +306,17 @@ class AndroidServer(private val context: Context) : AutoCloseable {
             localHost = { lanIpv4HostAndroid(context) }
         )
         lanPresence = presence
+        val apMgr = ApManager(context, config.dataDir)
+        this.apManager = apMgr
         val apPeers = ApPeerProbe(
             peers = peerReg,
             connections = conn,
             lanPort = config.lanPort,
             ownDeviceId = { db.deviceId() },
-            gateway = { defaultGatewayAndroid(context) }
+            gateway = { defaultGatewayAndroid(context) },
+            role = { apMgr.status().role }
         )
         this.apPeers = apPeers
-        val apMgr = ApManager(context, config.dataDir)
-        this.apManager = apMgr
         val orch = SyncOrchestrator(
             database = db,
             syncService = syncService,
@@ -318,6 +339,16 @@ class AndroidServer(private val context: Context) : AutoCloseable {
         )
         orch.start()
         orchestrator = orch
+        val autoAp = ApAutoConnect(
+            context = context,
+            database = db,
+            policy = policy,
+            apManager = apMgr,
+            scope = scope,
+            ownDeviceId = { db.deviceId() }
+        )
+        apAuto = autoAp
+        autoAp.start()
 
         // Presence + relay inbox: the daemon's half of remote P2P.
         val agent = RemotePeerAgent(
@@ -440,6 +471,7 @@ class AndroidServer(private val context: Context) : AutoCloseable {
 
     override fun close() {
         screenshots?.close()
+        apAuto?.stop()
         orchestrator?.stop()
         remoteAgent?.stop()
         relayClipboard?.stop()

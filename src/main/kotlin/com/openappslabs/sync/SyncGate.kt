@@ -17,6 +17,9 @@
 package com.openappslabs.sync
 
 import com.openappslabs.atena.sdk.model.AppStreamDto
+import com.openappslabs.atena.sdk.network.NetworkDecision
+import com.openappslabs.atena.sdk.network.NetworkGate
+import com.openappslabs.atena.sdk.network.NetworkPolicy
 import com.openappslabs.atena.sdk.selection.NetworkFacts
 import com.openappslabs.atena.sdk.selection.NetworkFactsProvider
 import com.openappslabs.atena.sdk.selection.TransportWeights
@@ -40,22 +43,38 @@ import org.slf4j.LoggerFactory
 class SyncGate(
     private val network: NetworkFactsProvider = NetworkFactsProvider { NetworkFacts.UNKNOWN },
     private val weights: () -> TransportWeights = { TransportWeights() },
-    private val clock: () -> Long = System::currentTimeMillis
+    private val clock: () -> Long = System::currentTimeMillis,
+    /** Shared SDK policy: Wi-Fi/LAN only unless mobile/metered is opted in. */
+    private val policy: () -> NetworkPolicy = { NetworkPolicy.WIFI_ONLY }
 ) {
+
+    private val gate = NetworkGate(policy = policy, facts = network)
 
     @Volatile
     private var lastHubRoundAt = 0L
 
     fun facts(): NetworkFacts = network.current()
 
+    fun policy(): NetworkPolicy = gate.currentPolicy()
+
+    fun check(): NetworkDecision = gate.check()
+
+    /** Mobile/unknown/metered routes are blocked by the shared SDK policy. */
+    fun allowedByPolicy(): Boolean = gate.allowed()
+
     /** A heavy transfer may leave only when the route costs the user nothing. */
-    fun heavyAllowed(): Boolean = facts().allowsHeavy
+    fun heavyAllowed(): Boolean {
+        val decision = check()
+        return decision.allowed && facts().allowsHeavy
+    }
 
     fun hubIntervalMs(): Long = weights().stability.cellularMinIntervalMs
 
     fun canRunHub(nowMs: Long = clock()): Boolean {
+        if (!check().allowed) return false
         val facts = facts()
         if (!facts.isCellularOnly) return true
+        // Cellular only reaches here when the policy explicitly opted in.
         return nowMs - lastHubRoundAt >= hubIntervalMs()
     }
 

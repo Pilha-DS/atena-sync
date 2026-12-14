@@ -98,7 +98,11 @@ data class Config(
      * when the socket drops the daemon is exactly where it was before, and it
      * reconnects with backoff.
      */
-    val inboxWebSocket: Boolean = true
+    val inboxWebSocket: Boolean = true,
+    /** Explicit opt-ins for the shared SDK network policy. Default: Wi-Fi/LAN only. */
+    val allowMobileData: Boolean = false,
+    val allowMetered: Boolean = false,
+    val allowUnknownNetwork: Boolean = false
 ) {
     val databaseFile: Path get() = dataDir.resolve("atena-sync.db")
 
@@ -143,7 +147,10 @@ data class Config(
                 inboxPollMs = value("ATENA_SYNC_INBOX_POLL_MS")?.toLongOrNull()
                     ?.coerceAtLeast(MIN_INBOX_POLL_MS)
                     ?: DEFAULT_INBOX_POLL_MS,
-                inboxWebSocket = value("ATENA_SYNC_INBOX_WS") !in setOf("0", "false", "no")
+                inboxWebSocket = value("ATENA_SYNC_INBOX_WS") !in setOf("0", "false", "no"),
+                allowMobileData = value("ATENA_SYNC_ALLOW_MOBILE_DATA") in setOf("1", "true", "yes"),
+                allowMetered = value("ATENA_SYNC_ALLOW_METERED") in setOf("1", "true", "yes"),
+                allowUnknownNetwork = value("ATENA_SYNC_ALLOW_UNKNOWN") in setOf("1", "true", "yes")
             )
         }
     }

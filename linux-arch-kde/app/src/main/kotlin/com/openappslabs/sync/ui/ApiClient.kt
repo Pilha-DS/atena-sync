@@ -64,6 +64,12 @@ class ApiClient(
     fun ap(peerId: String = ""): ApInfoResponse =
         get("/v1/ap?peer=$peerId", auth = false)
 
+    fun apSettings(): ApSettingsResponse =
+        get("/v1/ap/settings", auth = false)
+
+    fun setApSettings(body: ApSettingsRequest): ApSettingsResponse =
+        put("/v1/ap/settings", body, auth = false)
+
     fun apUp(peerId: String = "", channel: Int? = null): ApStatusResponse =
         post("/v1/ap/up?peer=$peerId" + (channel?.let { "&channel=$it" } ?: ""), Unit, auth = false)
 

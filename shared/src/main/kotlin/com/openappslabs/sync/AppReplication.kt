@@ -28,12 +28,14 @@ class AppReplication(
     peers: PeerSource,
     store: AppStreamStore,
     transports: List<AppTransport>,
-    activity: SyncActivity? = null
+    activity: SyncActivity? = null,
+    networkGate: com.openappslabs.atena.sdk.network.NetworkGate? = null
 ) {
     private val replication = com.openappslabs.atena.sdk.replication.AppReplication(
         peers = peers,
         store = store,
         transports = transports,
+        networkGate = networkGate,
         activity = { moved ->
             activity?.recordApp(
                 stream = "app:${moved.appId}/${moved.atenaId}",

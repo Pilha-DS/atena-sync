@@ -168,6 +168,25 @@ class Database(private val file: Path) {
         setMeta(connection, KEY_TRANSPORTS, csv)
     }
 
+    fun apAutoConnect(): Boolean = read { meta(it, KEY_AP_AUTO_CONNECT) } == "1"
+
+    fun setApAutoConnect(enabled: Boolean) = write { connection ->
+        setMeta(connection, KEY_AP_AUTO_CONNECT, if (enabled) "1" else "0")
+    }
+
+    fun apRoleMode(): String = ApAuto.normalizeRole(read { meta(it, KEY_AP_ROLE_MODE) })
+
+    fun setApRoleMode(role: String) = write { connection ->
+        setMeta(connection, KEY_AP_ROLE_MODE, ApAuto.normalizeRole(role))
+    }
+
+    /** Per-destination replication state, durable across restarts. */
+    fun replicationTracker(): String? = read { meta(it, KEY_REPLICATION_TRACKER) }
+
+    fun setReplicationTracker(raw: String) = write { connection ->
+        setMeta(connection, KEY_REPLICATION_TRACKER, raw)
+    }
+
     fun hubPullCursor(stream: String): Long = read {
         meta(it, hubPullKey(stream))?.toLongOrNull() ?: 0L
     } ?: 0L
@@ -583,6 +602,9 @@ class Database(private val file: Path) {
         const val KEY_HUB_CURSOR = "hub_cursor"
         const val KEY_HUB_PUSH_CURSOR = "hub_push_cursor"
         const val KEY_TRANSPORTS = "transports"
+        const val KEY_AP_AUTO_CONNECT = "ap_auto_connect"
+        const val KEY_AP_ROLE_MODE = "ap_role_mode"
+        const val KEY_REPLICATION_TRACKER = "replication_tracker"
         const val KEY_CLIPBOARD_SEQ = "clipboard_seq"
         const val KEY_CLIPBOARD_PAUSED = "clipboard_paused"
         const val KEY_NOTIFICATION_SEQ = "notification_seq"

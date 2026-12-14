@@ -139,6 +139,9 @@ class MainActivity : Activity() {
     private var lastClipboardState: ClipboardStateResponse = ClipboardStateResponse()
     private var lastNotificationItems: List<NotificationItemDto> = emptyList()
     private var lastNotificationState: NotificationStateResponse = NotificationStateResponse()
+    private var lastApAutoConnect: Boolean = false
+    private var lastApRole: String = ApAuto.ROLE_AUTO
+    private var lastApStatus: ApStatus? = null
     private var hubUrlDraft: String = ""
     private var hubTokenDraft: String = ""
     private var manualTokenDraft: String = ""
@@ -1625,8 +1628,9 @@ class MainActivity : Activity() {
             )
         )
         contentBox.addView(ui.muted(
-            "Habilitado não significa conectado. A prioridade e a escolha automática continuam " +
-                "com o daemon; aqui você só liga e desliga cada caminho."
+            "Os transportes aparecem separados por rede (LAN, AP, Internet, Wi-Fi Direct, Bluetooth) " +
+                "e, dentro de cada rede, pelo modo (P2P, Cliente/Servidor, HUB). " +
+                "Habilitar não significa conectado: o daemon escolhe a melhor rota para cada dispositivo."
         ))
         contentBox.addView(ui.spacer(12))
 
@@ -1634,12 +1638,15 @@ class MainActivity : Activity() {
         if (transports.isEmpty()) {
             contentBox.addView(emptyCard(R.drawable.ic_lan, "Carregando transportes", "Aguardando o daemon responder."))
         } else {
-            val card = ui.surfaceCard(0)
-            transports.forEachIndexed { index, transport ->
-                if (index > 0) card.addView(ui.divider(0))
-                card.addView(transportRow(transport))
+            TransportCatalog.groups.forEach { group ->
+                contentBox.addView(transportGroupHeader(group))
+                val card = ui.surfaceCard(0)
+                group.entries.forEachIndexed { index, entry ->
+                    if (index > 0) card.addView(ui.divider(0))
+                    card.addView(transportRow(entry))
+                }
+                contentBox.addView(card)
             }
-            contentBox.addView(card)
         }
 
         contentBox.addView(sectionLabel("Hub (fallback pela internet)"))
@@ -1683,47 +1690,63 @@ class MainActivity : Activity() {
         contentBox.addView(hubCard)
     }
 
-    private fun transportRow(transport: TransportDto): View {
-        val links = linksForTransport(transport.id)
-        val connected = links.any { it.available }
+    private fun transportGroupHeader(group: TransportGroupSpec): View {
+        val box = ui.column().apply { setPadding(0, ui.dp(18), 0, ui.dp(8)) }
+        box.addView(ui.label(group.title.uppercase(Locale.getDefault())))
+        box.addView(ui.spacer(2))
+        box.addView(ui.muted(group.description))
+        return box
+    }
+
+    private fun transportRow(entry: TransportEntrySpec): View {
+        val transport = entry.toggleId?.let { id ->
+            lastStatus?.transports.orEmpty().firstOrNull { it.id == id }
+        }
+        val links = linksForTransport(entry)
+        val preferred = lastStatus?.preferredLink
+        val linkInUse = preferred != null && links.any { it.available && it.id == preferred }
+        val statusCode = transportEntryStatus(
+            spec = entry,
+            daemonImplemented = transport?.implemented,
+            enabled = transport?.enabled,
+            available = transport?.available,
+            reason = transport?.reason,
+            hasAvailableLink = links.any { it.available },
+            linkInUse = linkInUse
+        )
         val row = ui.row().apply { setPadding(ui.dp(14), ui.dp(12), ui.dp(12), ui.dp(12)) }
-        row.addView(ui.avatar(transportIcon(transport.id), 38))
+        row.addView(ui.avatar(transportIcon(entry.id), 38))
         row.addView(ui.spacer(0, 12))
         val texts = ui.column().apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val titleRow = ui.row()
-        titleRow.addView(ui.body(humanTransport(transport.id)).also {
+        titleRow.addView(ui.body(entry.title).also {
             it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
         titleRow.addView(ui.spacer(0, 8))
-        val (pillText, pillTone) = when {
-            !transport.implemented -> "Indisponível" to Tone.Neutral
-            !transport.enabled -> "Desabilitado" to Tone.Neutral
-            connected -> "Conectado" to Tone.Ok
-            transport.available -> "Disponível" to Tone.Accent
-            transport.reason == "ap_down" -> "Rede privada desligada" to Tone.Warning
-            transport.reason == "no_peers" -> "Aguardando dispositivo" to Tone.Warning
-            transport.reason == "hub_not_configured" -> "Hub não configurado" to Tone.Warning
-            else -> "Indisponível" to Tone.Warning
-        }
-        titleRow.addView(ui.pill(pillText, pillTone))
+        titleRow.addView(ui.pill(TransportStatus.human(statusCode), transportTone(statusCode)))
         texts.addView(titleRow)
         texts.addView(ui.spacer(3))
-        texts.addView(ui.subtitle(transportDescription(transport)))
+        texts.addView(ui.subtitle(entry.description))
         row.addView(texts)
-        row.addView(android.widget.Switch(this).apply {
-            isChecked = transport.enabled
-            isEnabled = transport.implemented
-            setOnCheckedChangeListener { _, checked -> setTransport(transport.id, checked) }
-        })
+        if (entry.toggleId != null) {
+            row.addView(android.widget.Switch(this).apply {
+                isChecked = transport?.enabled == true
+                isEnabled = entry.implemented && (transport?.implemented ?: true)
+                setOnCheckedChangeListener { _, checked ->
+                    entry.toggleId?.let { id -> setTransport(id, checked) }
+                }
+            })
+        }
         return row
     }
 
     private fun renderPrivateNetwork() {
         val pair = lastPair
         val apLinks = lastStatus?.links.orEmpty().filter { it.kind == "ap" }
-        val active = apLinks.any { it.available }
+        val apStatus = lastApStatus
+        val active = apStatus?.active == true || apLinks.any { it.available }
         contentBox.addView(
             pageHeader(
                 titleText = "Rede privada",
@@ -1741,7 +1764,13 @@ class MainActivity : Activity() {
         val texts = ui.column().apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        texts.addView(ui.body(if (active) "Rede privada ativa" else "Rede privada disponível").also {
+        val stateTitle = when {
+            apStatus?.active == true && apStatus.role == ApManager.ROLE_CLIENT -> "Conectado ao AP do par"
+            apStatus?.active == true && apStatus.role == ApManager.ROLE_HOST -> "Hospedando rede privada"
+            active -> "Rede privada ativa"
+            else -> "Rede privada disponível"
+        }
+        texts.addView(ui.body(stateTitle).also {
             it.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             it.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
@@ -1751,15 +1780,17 @@ class MainActivity : Activity() {
         card.addView(head)
         card.addView(ui.spacer(10))
         card.addView(ui.muted(
-            "Somente o PC hospeda esta rede. O celular entra nela automaticamente, com as " +
-                "credenciais derivadas do pareamento — a rede tem autenticação, você só não digita a senha."
+            "A rede usa credenciais derivadas do pareamento — você não digita senha. " +
+                "Quando o celular entra no AP do PC, o PC faz NAT e o celular usa a internet dele como ponte."
         ))
         card.addView(ui.spacer(8))
         card.addView(ui.divider(0))
         card.addView(ui.spacer(6))
-        card.addView(ui.kvRow("Hospedada por", apLinks.firstOrNull()?.let { peerById(it.peerDeviceId.orEmpty())?.deviceName } ?: "PC vinculado"))
         card.addView(ui.kvRow("Dispositivos conectados", "${apLinks.mapNotNull { it.peerDeviceId }.distinct().size}"))
-        card.addView(ui.kvRow("Disponibilidade", if (apLinks.isNotEmpty()) "Disponível" else "Aguardando o PC"))
+        card.addView(ui.kvRow("Papel efetivo", apEffectiveRoleLabel(lastApRole)))
+        if (apStatus != null && apStatus.reason.isNotBlank()) {
+            card.addView(ui.kvRow("Motivo", apStatus.reason))
+        }
         card.addView(ui.spacer(12))
         val actions = ui.row().apply { weightSum = 2f }
         actions.addView(ui.primaryButton("Conectar", iconRes = R.drawable.ic_link) { joinPrivateAp() }
@@ -1769,6 +1800,51 @@ class MainActivity : Activity() {
             .also { it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
         card.addView(actions)
         contentBox.addView(card)
+
+        contentBox.addView(ui.spacer(10))
+        val autoCard = ui.surfaceCard(16)
+        autoCard.addView(cardHeader("Conexão automática do AP"))
+        autoCard.addView(ui.spacer(8))
+        val autoRow = ui.row()
+        val autoTexts = ui.column().apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        autoTexts.addView(ui.body("Ligar sozinho"))
+        autoTexts.addView(ui.subtitle("O daemon sobe ou entra na rede privada conforme o papel escolhido."))
+        autoRow.addView(autoTexts)
+        autoRow.addView(ui.spacer(0, 10))
+        autoRow.addView(android.widget.Switch(this).apply {
+            isChecked = lastApAutoConnect
+            setOnCheckedChangeListener { _, checked -> setApAutoConnect(checked) }
+        })
+        autoCard.addView(autoRow)
+        autoCard.addView(ui.spacer(12))
+        autoCard.addView(ui.muted("Papel neste aparelho"))
+        autoCard.addView(ui.spacer(8))
+        val roleRow = ui.row().apply { weightSum = 3f }
+        listOf(
+            ApAuto.ROLE_AUTO to "Automático",
+            ApAuto.ROLE_JOIN to "Só conectar",
+            ApAuto.ROLE_HOST to "Só hospedar"
+        ).forEachIndexed { index, (role, label) ->
+            if (index > 0) roleRow.addView(ui.spacer(0, 6))
+            val button = if (lastApRole == role) {
+                ui.primaryButton(label) { setApRoleMode(role) }
+            } else {
+                ui.secondaryButton(label) { setApRoleMode(role) }
+            }
+            button.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            roleRow.addView(button)
+        }
+        autoCard.addView(roleRow)
+        autoCard.addView(ui.spacer(8))
+        autoCard.addView(ui.muted(ApAuto.description(lastApRole)))
+        autoCard.addView(ui.spacer(4))
+        autoCard.addView(ui.muted(
+            "No celular, “Só conectar” entra no AP do PC sem criar AP próprio (internet pelo PC como ponte). " +
+                "“Só hospedar” faz o inverso."
+        ))
+        contentBox.addView(autoCard)
 
         val targets = pair?.pairedDevices.orEmpty()
         if (targets.isNotEmpty()) {
@@ -2168,7 +2244,10 @@ class MainActivity : Activity() {
         val clipboardItems: List<ClipboardItemDto>,
         val clipboardState: ClipboardStateResponse,
         val notificationItems: List<NotificationItemDto>,
-        val notificationState: NotificationStateResponse
+        val notificationState: NotificationStateResponse,
+        val apAutoConnect: Boolean,
+        val apRole: String,
+        val apStatus: ApStatus?
     )
 
     private fun refreshAsync() {
@@ -2194,7 +2273,10 @@ class MainActivity : Activity() {
                         clipboardState = clipboard?.stats() ?: ClipboardStateResponse(enabled = false),
                         notificationItems = notifications?.listSince(0L, 200)?.items.orEmpty(),
                         notificationState = notifications?.stats()
-                            ?: NotificationStateResponse(enabled = false)
+                            ?: NotificationStateResponse(enabled = false),
+                        apAutoConnect = server.database()?.apAutoConnect() == true,
+                        apRole = server.database()?.apRoleMode() ?: ApAuto.ROLE_AUTO,
+                        apStatus = runCatching { server.apManager()?.status() }.getOrNull()
                     )
                 }.getOrNull()
             }
@@ -2213,6 +2295,9 @@ class MainActivity : Activity() {
             lastClipboardState = snap.clipboardState
             lastNotificationItems = snap.notificationItems
             lastNotificationState = snap.notificationState
+            lastApAutoConnect = snap.apAutoConnect
+            lastApRole = snap.apRole
+            lastApStatus = snap.apStatus
             if (hubUrlDraft.isBlank()) hubUrlDraft = snap.status?.hubUrl.orEmpty()
             refreshHeader()
             // Rebuilding while the user types would steal focus and reset the caret.
@@ -2490,6 +2575,15 @@ class MainActivity : Activity() {
             pendingJoin?.let { link ->
                 pendingJoin = null
                 applyJoinLink(link)
+            } ?: refreshAsync()
+        } else if (requestCode == requestNearby) {
+            val db = SyncApp.serverOrNull()?.database()
+            uiScope.launch {
+                withContext(Dispatchers.IO) {
+                    db?.setApAutoConnect(false)
+                }
+                ui.toast("Permissão de Wi-Fi negada — conexão automática desligada")
+                refreshAsync()
             }
         }
     }
@@ -2528,6 +2622,50 @@ class MainActivity : Activity() {
             return
         }
         requestPermissions(arrayOf(permission), requestMedia)
+    }
+
+    private fun setApAutoConnect(enabled: Boolean) {
+        if (enabled && Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.NEARBY_WIFI_DEVICES), requestNearby)
+        }
+        val db = SyncApp.serverOrNull()?.database() ?: run {
+            ui.toast("Serviço não está pronto")
+            return
+        }
+        uiScope.launch {
+            withContext(Dispatchers.IO) { db.setApAutoConnect(enabled) }
+            ui.toast(if (enabled) "Conexão automática do AP ligada" else "Conexão automática do AP desligada")
+            refreshAsync()
+        }
+    }
+
+    private fun setApRoleMode(role: String) {
+        val server = SyncApp.serverOrNull() ?: return
+        val db = server.database() ?: return
+        uiScope.launch {
+            withContext(Dispatchers.IO) {
+                db.setApRoleMode(role)
+                server.policy()?.applyApRoleOverride(role)
+            }
+            ui.toast("Papel do AP: ${ApAuto.label(role)}")
+            refreshAsync()
+        }
+    }
+
+    private fun apEffectiveRoleLabel(role: String): String {
+        if (role != ApAuto.ROLE_AUTO) return ApAuto.label(role)
+        val transports = lastStatus?.transports.orEmpty()
+        val hostEnabled = transports.firstOrNull { it.id == "ap_host" }?.enabled == true
+        val joinEnabled = transports.firstOrNull { it.id == "ap_join" }?.enabled == true
+        return when {
+            hostEnabled && !joinEnabled -> "Hospedar"
+            joinEnabled && !hostEnabled -> "Conectar"
+            hostEnabled && joinEnabled -> "Conectar (padrão do celular)"
+            else -> "Desligado"
+        }
     }
 
     private fun joinPrivateAp() {
@@ -2595,10 +2733,11 @@ class MainActivity : Activity() {
     }
 
     private fun transportIcon(id: String): Int = when (id) {
-        "lan" -> R.drawable.ic_lan
-        "ap_host", "ap_join" -> R.drawable.ic_lock
-        "hub_wifi", "hub_cellular" -> R.drawable.ic_server
+        "lan", "sync_p2p_lan" -> R.drawable.ic_lan
+        "ap_host", "ap_join", "sync_p2p_ap" -> R.drawable.ic_lock
+        "hub_wifi", "hub_cellular", "internet_client" -> R.drawable.ic_server
         "p2p_remote" -> R.drawable.ic_link
+        "wifi_direct", "bluetooth" -> R.drawable.ic_link
         else -> R.drawable.ic_lan
     }
 
@@ -2614,61 +2753,46 @@ class MainActivity : Activity() {
         else -> "Texto"
     }
 
-    private fun linksForTransport(id: String): List<LinkDto> = lastStatus?.links.orEmpty().filter { link ->
-        when (id) {
-            "lan" -> link.kind == "lan"
-            "ap_host" -> link.kind == "ap" && !link.method.contains("phone_host")
-            "ap_join" -> link.kind == "ap" && link.method.contains("phone_host")
-            "hub_wifi" -> link.kind == "hub_wifi"
-            "hub_cellular" -> link.kind == "hub_cellular"
-            "p2p_remote" -> link.kind == "p2p_remote" || link.kind == "p2p"
-            "wifi_direct" -> link.kind == "wifi_direct"
-            "bluetooth" -> link.kind == "bluetooth"
-            else -> false
-        }
+    private fun linksForTransport(entry: TransportEntrySpec): List<LinkDto> =
+        lastStatus?.links.orEmpty().filter { entry.matchesLink(it.kind, it.method) }
+
+    private fun transportTone(code: String): Tone = when (code) {
+        TransportStatus.IN_USE, TransportStatus.AVAILABLE -> Tone.Accent
+        TransportStatus.CONNECTED -> Tone.Ok
+        TransportStatus.DISABLED,
+        TransportStatus.NOT_IMPLEMENTED,
+        TransportStatus.NOT_AVAILABLE -> Tone.Neutral
+        else -> Tone.Warning
     }
 
-    private fun humanLane(link: LinkDto): String = when (link.kind) {
-        "lan" -> "Rede local"
-        "ap" -> "Rede privada"
-        "hub_wifi" -> "Hub via Wi‑Fi"
-        "hub_cellular" -> "Hub via dados móveis"
-        "wifi_direct" -> "Wi‑Fi Direct"
-        "bluetooth" -> "Bluetooth"
+    private fun humanLane(link: LinkDto): String = when {
+        link.method == "p2p_remote" -> "Internet · P2P"
+        link.method == "sync_p2p_lan" -> "LAN · P2P (Sync)"
+        link.method.startsWith("sync_p2p_ap") -> "AP · P2P (Sync)"
+        link.kind == "lan" -> "LAN"
+        link.kind == "ap" -> "AP"
+        link.kind == "hub_wifi" -> "Internet · HUB (Wi‑Fi)"
+        link.kind == "hub_cellular" -> "Internet · HUB (dados móveis)"
+        link.kind == "wifi_direct" -> "Wi‑Fi Direct"
+        link.kind == "bluetooth" -> "Bluetooth"
         else -> link.method.ifBlank { link.kind }
     }
 
     private fun humanLaneName(id: String): String = when {
-        id.startsWith("hub") -> "Hub"
-        id.contains("ap") -> "Rede privada"
-        id.contains("lan") -> "Rede local"
-        id.contains("remote") -> "Direto pela internet"
+        id.startsWith("sync_p2p_lan") -> "LAN · P2P (Sync)"
+        id.startsWith("sync_p2p_ap") -> "AP · P2P (Sync)"
+        id.startsWith("lan") -> "LAN · Cliente/Servidor"
+        id.startsWith("ap") -> "AP · Cliente/Servidor"
+        id.startsWith("hub_wifi") -> "Internet · HUB (Wi‑Fi)"
+        id.startsWith("hub_cellular") -> "Internet · HUB (dados móveis)"
+        id.startsWith("hub") -> "Internet · HUB"
+        id.startsWith("remote") || id.startsWith("p2p") -> "Internet · P2P"
+        id.startsWith("wifi_direct") -> "Wi‑Fi Direct · P2P"
+        id.startsWith("bluetooth") -> "Bluetooth · P2P"
         else -> id
     }
 
-    private fun humanTransport(id: String): String = when (id) {
-        "lan" -> "Rede local"
-        "ap_host" -> "Hospedar rede privada"
-        "ap_join" -> "Conectar à rede privada"
-        "hub_wifi" -> "Hub via Wi‑Fi"
-        "hub_cellular" -> "Hub via dados móveis"
-        "p2p_remote" -> "Direto pela internet"
-        "wifi_direct" -> "Wi‑Fi Direct"
-        "bluetooth" -> "Bluetooth"
-        else -> id
-    }
-
-    private fun transportDescription(transport: TransportDto): String = when (transport.id) {
-        "lan" -> "Roteador ou cabo compartilhado; o caminho mais rápido quando os dois estão na mesma rede."
-        "ap_host" -> "Este aparelho hospeda uma rede privada para o outro lado entrar."
-        "ap_join" -> "Entra na rede privada hospedada pelo PC, sem digitar senha."
-        "hub_wifi" -> "Passa pelo hub pela internet quando a rede local não alcança."
-        "hub_cellular" -> "Usa dados móveis para alcançar o hub; consome sua franquia."
-        "p2p_remote" -> "Conexão direta pela internet entre os dispositivos."
-        "wifi_direct" -> "Conexão direta por Wi‑Fi, sem roteador."
-        "bluetooth" -> "Conexão direta por Bluetooth."
-        else -> if (transport.implemented) "Transporte disponível" else "Ainda não disponível"
-    }
+    private fun humanTransport(id: String): String = TransportCatalog.labelForToggle(id) ?: id
 
     private fun humanRate(bytesPerSec: Double): String = when {
         bytesPerSec >= 1_048_576 -> String.format("%.1f MB/s", bytesPerSec / 1_048_576.0)

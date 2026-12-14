@@ -14,6 +14,13 @@ repositories {
     mavenCentral()
 }
 
+sourceSets {
+    main {
+        // Linux and Android compile the same universal core from shared/.
+        kotlin.srcDirs("src/main/kotlin", "shared/src/main/kotlin")
+    }
+}
+
 kotlin {
     jvmToolchain(21)
     compilerOptions {

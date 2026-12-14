@@ -75,7 +75,12 @@ data class TransportDto(
     val enabled: Boolean = false,
     val available: Boolean = false,
     val reason: String = "",
-    val implemented: Boolean = true
+    val implemented: Boolean = true,
+    val medium: String = "",
+    val role: String = "",
+    val mediumLabel: String = "",
+    val roleLabel: String = "",
+    val label: String = ""
 )
 
 @Serializable
@@ -87,8 +92,10 @@ data class TransportsResponse(
 @Serializable
 data class TransportsUpdateRequest(
     val lan: Boolean? = null,
+    val sync_p2p_lan: Boolean? = null,
     val ap_host: Boolean? = null,
     val ap_join: Boolean? = null,
+    val sync_p2p_ap: Boolean? = null,
     val hub_wifi: Boolean? = null,
     val hub_cellular: Boolean? = null,
     val p2p_remote: Boolean? = null,
@@ -162,6 +169,8 @@ data class LinkDto(
     val latencyMs: Long? = null,
     val label: String = "",
     val score: Double = 0.0,
+    /** Scored lane identity (`p2p_lan`, `client_ap_pc_host`, `hub`, …). */
+    val method: String = "",
     val peerDeviceId: String? = null,
     val directions: DirectionsDto? = null
 )
@@ -170,6 +179,8 @@ data class LinkDto(
 data class ApInfoResponse(
     val implemented: Boolean = false,
     val active: Boolean = false,
+    /** `host` when this device created the AP, `client` when it joined a peer's. */
+    val role: String = "none",
     val ssid: String = "",
     val psk: String = "",
     val hidden: Boolean = true,
@@ -184,11 +195,27 @@ data class ApInfoResponse(
 data class ApStatusResponse(
     val implemented: Boolean = false,
     val active: Boolean = false,
+    val role: String = "none",
     val ssid: String = "",
     val channel: Int = 0,
     val interfaceName: String = "",
     val host: String = "",
     val reason: String = ""
+)
+
+@Serializable
+data class ApSettingsRequest(
+    val auto_connect: Boolean? = null,
+    val role: String? = null
+)
+
+@Serializable
+data class ApSettingsResponse(
+    val ok: Boolean = true,
+    val autoConnect: Boolean = false,
+    val role: String = "auto",
+    val effectiveRole: String = "",
+    val message: String = ""
 )
 
 @Serializable

@@ -146,7 +146,9 @@ class ApManager(
         leaveJoined()
 
         val builder = WifiNetworkSpecifier.Builder().setSsid(ssid)
-        if (psk.isNotBlank()) builder.setWpa2Passphrase(psk)
+        // The private AP advertises WPA3 SAE (with WPA-PSK fallback); the
+        // derived passphrase is accepted by both.
+        if (psk.isNotBlank()) builder.setWpa3Passphrase(psk)
         val specifier = builder.build()
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -159,6 +161,9 @@ class ApManager(
             override fun onAvailable(network: Network) {
                 joinedNetwork = network
                 joinedSsid = ssid
+                // Route this app's traffic over the peer's AP; when the PC
+                // hosts it, its NAT makes that the internet path too.
+                runCatching { manager.bindProcessToNetwork(network) }
                 latch.countDown()
             }
 

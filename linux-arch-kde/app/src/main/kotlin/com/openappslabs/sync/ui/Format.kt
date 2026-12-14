@@ -56,38 +56,50 @@ fun humanNetwork(raw: String): String = when (raw) {
     else -> raw
 }
 
-fun humanTransport(id: String): String = when (id) {
-    "lan" -> "Rede local"
-    "ap_host" -> "Hospedar rede privada"
-    "ap_join" -> "Conectar à rede privada"
-    "hub_wifi" -> "Hub via Wi-Fi"
-    "hub_cellular" -> "Hub via dados móveis"
-    "p2p_remote" -> "Direto pela internet"
-    "wifi_direct" -> "Wi-Fi Direct"
-    "bluetooth" -> "Bluetooth"
-    else -> id
-}
+fun humanTransport(id: String): String = TransportUiCatalog.labelForToggle(id) ?: id
 
-fun transportDescription(id: String): String = when (id) {
-    "lan" -> "Conexão direta na mesma rede, por Wi-Fi ou cabo."
-    "ap_host" -> "Cria uma rede privada neste dispositivo para o outro entrar."
-    "ap_join" -> "Entra na rede privada criada pelo outro dispositivo."
-    "hub_wifi" -> "Passa pelo servidor quando a rede local não alcança."
-    "hub_cellular" -> "Usa dados móveis para falar com o servidor."
-    "p2p_remote" -> "Conexão direta entre os dispositivos pela internet."
-    "wifi_direct" -> "Ainda não implementado neste daemon."
-    "bluetooth" -> "Ainda não implementado neste daemon."
-    else -> ""
-}
+fun transportDescription(id: String): String = TransportUiCatalog.entry(id)?.description.orEmpty()
 
-/** Lane id (`lan:abc`, `hub:…`) → readable name. */
+/** Lane id (`lan:abc`, `remote:…`) → readable name. */
 fun humanLane(kind: String): String = when {
-    kind.startsWith("lan") -> "Rede local"
-    kind.startsWith("ap") -> "Rede privada"
-    kind.startsWith("hub") -> "Hub"
-    kind.startsWith("p2p") -> "Direto pela internet"
+    kind.startsWith("sync_p2p_lan") -> "LAN · P2P (Sync)"
+    kind.startsWith("sync_p2p_ap") -> "AP · P2P (Sync)"
+    kind.startsWith("lan") -> "LAN"
+    kind.startsWith("ap") -> "AP"
+    kind.startsWith("hub_wifi") -> "Internet · HUB (Wi-Fi)"
+    kind.startsWith("hub_cellular") -> "Internet · HUB (dados móveis)"
+    kind.startsWith("hub") -> "Internet · HUB"
+    kind.startsWith("p2p") || kind.startsWith("remote") -> "Internet · P2P"
+    kind.startsWith("wifi_direct") -> "Wi-Fi Direct"
+    kind.startsWith("bluetooth") -> "Bluetooth"
     kind.isBlank() -> "—"
     else -> kind
+}
+
+/** Link → readable medium + role. Remote links ride on hub Wi-Fi but are P2P. */
+fun humanLane(link: LinkDto): String = when {
+    link.method == "p2p_remote" -> "Internet · P2P"
+    link.method == "sync_p2p_lan" -> "LAN · P2P (Sync)"
+    link.method.startsWith("sync_p2p_ap") -> "AP · P2P (Sync)"
+    else -> humanLane(link.kind)
+}
+
+/** Scored lane id (`client_lan`, `hub`, …) → medium + role label. */
+fun humanMethod(id: String): String = when (id) {
+    "p2p_lan" -> "LAN · P2P (SDK)"
+    "sync_p2p_lan" -> "LAN · P2P (Sync)"
+    "client_lan" -> "LAN · Cliente/Servidor"
+    "p2p_ap_pc_host" -> "AP · P2P (SDK, PC hospeda)"
+    "p2p_ap_phone_host" -> "AP · P2P (SDK, celular hospeda)"
+    "sync_p2p_ap_pc_host" -> "AP · P2P (Sync, PC hospeda)"
+    "sync_p2p_ap_phone_host" -> "AP · P2P (Sync, celular hospeda)"
+    "client_ap_pc_host" -> "AP · Cliente/Servidor (PC hospeda)"
+    "client_ap_phone_host" -> "AP · Cliente/Servidor (celular hospeda)"
+    "p2p_remote" -> "Internet · P2P"
+    "hub" -> "Internet · HUB"
+    "wifi_direct" -> "Wi-Fi Direct · P2P"
+    "bluetooth" -> "Bluetooth · P2P"
+    else -> id
 }
 
 fun humanReason(reason: String): String = when (reason) {

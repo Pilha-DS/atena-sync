@@ -172,6 +172,8 @@ data class ApJoinRequest(
 data class ApInfoResponse(
     val implemented: Boolean = false,
     val active: Boolean = false,
+    /** `host` when this device created the AP, `client` when it joined a peer's. */
+    val role: String = "none",
     val ssid: String = "",
     val psk: String = "",
     val hidden: Boolean = true,
@@ -223,7 +225,15 @@ data class TransportDto(
     val reason: String = "",
     val implemented: Boolean = true,
     /** `hub_*` lanes only serve the legacy streams; the universal path never uses them. */
-    val legacy: Boolean = false
+    val legacy: Boolean = false,
+    /** First taxonomy level: `lan`, `ap`, `internet`, `wifi_direct`, `bluetooth`. */
+    val medium: String = "",
+    /** Second taxonomy level inside the medium: `p2p`, `client_server`, `hub`. */
+    val role: String = "",
+    val mediumLabel: String = "",
+    val roleLabel: String = "",
+    /** Combined label, e.g. `LAN · Cliente/Servidor`. */
+    val label: String = ""
 )
 
 @Serializable
@@ -235,8 +245,10 @@ data class TransportsResponse(
 @Serializable
 data class TransportsUpdateRequest(
     val lan: Boolean? = null,
+    val sync_p2p_lan: Boolean? = null,
     val ap_host: Boolean? = null,
     val ap_join: Boolean? = null,
+    val sync_p2p_ap: Boolean? = null,
     val hub_wifi: Boolean? = null,
     val hub_cellular: Boolean? = null,
     val p2p_remote: Boolean? = null,

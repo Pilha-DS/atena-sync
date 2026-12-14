@@ -48,6 +48,7 @@ import com.openappslabs.sync.ui.fmtRelative
 import com.openappslabs.sync.ui.humanBytes
 import com.openappslabs.sync.ui.humanLane
 import com.openappslabs.sync.ui.humanLatency
+import com.openappslabs.sync.ui.humanMethod
 import com.openappslabs.sync.ui.humanRate
 import com.openappslabs.sync.ui.theme.Atena
 import com.openappslabs.sync.ui.theme.Spacing
@@ -329,7 +330,7 @@ private fun DeviceDetail(state: SyncUiState) {
                         )
                         Text(
                             if (online) {
-                                "Conectado via ${humanLane(link?.kind.orEmpty())}"
+                                "Conectado via ${link?.let { humanLane(it) } ?: "—"}"
                             } else {
                                 "Offline — o outro aparelho não está alcançável agora"
                             },
@@ -384,9 +385,9 @@ private fun DeviceDetail(state: SyncUiState) {
                 KeyValueRow("Porta", if (peer.port > 0) "${peer.port}" else "—", mono = true)
                 KeyValueRow(
                     "Transporte",
-                    link?.let { humanLane(it.kind) } ?: "—"
+                    link?.let { humanLane(it) } ?: "—"
                 )
-                KeyValueRow("Método", plan?.selected ?: "—", mono = true)
+                KeyValueRow("Método", plan?.selected?.let { humanMethod(it) } ?: "—")
                 KeyValueRow("Interface", choice?.interfaceName?.ifBlank { "—" } ?: "—", mono = true)
                 KeyValueRow("Latência ida", humanLatency(outbound?.latencyMs))
                 KeyValueRow("Latência volta", humanLatency(inbound?.latencyMs))

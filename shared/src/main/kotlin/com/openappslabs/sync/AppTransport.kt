@@ -30,7 +30,8 @@ open class RemoteSyncAppTransport(
     override val id: String,
     private val remote: RemoteSyncClient,
     private val token: () -> String,
-    private val availability: (DiscoveredPeer) -> Boolean = { true }
+    private val availability: (DiscoveredPeer) -> Boolean = { true },
+    override val usesInternet: Boolean = id in setOf("remote", "hub", "p2p_remote")
 ) : AppTransport {
 
     override fun available(peer: DiscoveredPeer): Boolean = availability(peer)
@@ -78,6 +79,7 @@ class HubAppTransport(
 ) : AppTransport {
 
     override val id: String = PEER_ID
+    override val usesInternet: Boolean get() = true
 
     override fun available(peer: DiscoveredPeer): Boolean =
         peer.deviceId == PEER_ID && target() != null

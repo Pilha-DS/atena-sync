@@ -144,7 +144,7 @@ class MdnsDiscovery(
             val peerId = info.getPropertyString("deviceId") ?: return
             if (peerId == deviceId) return
             peers.remove(peerId)
-            connections.remove(ConnectionManager.lanId(peerId))
+            connections.removeLanPeer(peerId)
             log.info("peer left: {}", peerId)
         }
 
@@ -164,17 +164,12 @@ class MdnsDiscovery(
                 port = port
             )
             peers.upsert(peer)
-            connections.upsert(
-                LinkCandidate(
-                    id = ConnectionManager.lanId(peerId),
-                    kind = LinkKind.LAN,
-                    available = true,
-                    label = name,
-                    peerHost = host,
-                    peerPort = port,
-                    peerDeviceId = peerId,
-                    batteryImpact = 5
-                )
+            connections.upsertLanPeer(
+                peerDeviceId = peerId,
+                host = host,
+                port = port,
+                label = name,
+                batteryImpact = 5
             )
             onDiscovered?.invoke(peer)
             log.info("peer found: {} at {}:{}", name, host, port)

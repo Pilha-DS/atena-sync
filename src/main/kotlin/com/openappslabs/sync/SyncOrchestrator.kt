@@ -78,6 +78,15 @@ class SyncOrchestrator(
     private var streamWakeJob: Job? = null
     private val auditJson = Json { encodeDefaults = true; explicitNulls = false }
 
+    /** Per-destination replication state persisted across restarts. */
+    private val streamTracker = StreamReplicationTracker(
+        initialJson = database.replicationTracker(),
+        persist = { database.setReplicationTracker(it) }
+    )
+
+    @Volatile
+    private var lastStreamWakeAt = 0L
+
     /** Last hub round of the universal streams, to space the internet calls. */
     @Volatile
     private var lastHubAppRoundAt = 0L
@@ -110,6 +119,8 @@ class SyncOrchestrator(
             // never be discovered by the request path, which holds the mutex.
             runCatching { probeHub() }
                 .onFailure { log.debug("hub probe failed: {}", it.message) }
+            var idleDelay = LAN_PERIOD_MS
+            var lastGeneration = streamTracker.generation()
             while (isActive) {
                 runCatching { lanPresence?.refresh() }
                     .onFailure { log.debug("lan presence refresh failed: {}", it.message) }
@@ -120,9 +131,20 @@ class SyncOrchestrator(
                 runCatching { converge() }
                     .onFailure { log.debug("periodic converge failed: {}", it.message) }
                 peers.prune(olderThanMs = 180_000L).forEach { peerId ->
-                    connections.remove(ConnectionManager.lanId(peerId))
+                    connections.removeLanPeer(peerId)
                 }
-                delay(LAN_PERIOD_MS)
+                // Light adaptive reconciliation: active cadence after any
+                // local/peer change, backing off while idle instead of a
+                // fixed high-frequency poll.
+                val generation = streamTracker.generation()
+                val woken = System.currentTimeMillis() - lastStreamWakeAt < LAN_PERIOD_MS
+                if (generation != lastGeneration || woken || streamTracker.dirtyTargets().isNotEmpty()) {
+                    idleDelay = LAN_PERIOD_MS
+                    lastGeneration = generation
+                } else {
+                    idleDelay = (idleDelay * 2).coerceAtMost(IDLE_RECONCILE_MS)
+                }
+                delay(idleDelay)
             }
         }
         streamWakeJob = scope.launch(Dispatchers.IO) {
@@ -319,8 +341,13 @@ class SyncOrchestrator(
      * until the daemon's own time comes around.
      */
     fun requestStreamConverge() {
+        lastStreamWakeAt = System.currentTimeMillis()
+        streamTracker.markChange()
         streamWake.trySend(Unit)
     }
+
+    /** Per-destination replication diagnostics (dirty targets, generations). */
+    fun streamReplicationState(): ReplicationTrackerSnapshot = streamTracker.snapshot()
 
     /**
      * Explicit "sync now" from an app on this machine: one streams round right
@@ -379,23 +406,66 @@ class SyncOrchestrator(
      * @return streams changed by the peer pass.
      */
     private suspend fun convergeStreamsLocked(forceHub: Boolean): Int {
-        val peerChanged = runCatching { appReplication?.converge() }
-            .onFailure { log.debug("app replication failed: {}", it.message) }
-            .getOrNull() ?: 0
+        val localReplication = appReplication
+        var peerChanged = 0
+        if (localReplication != null) {
+            val started = streamTracker.beginAttempt(StreamReplicationTracker.TARGET_LAN)
+            val result = runCatching { localReplication.converge() }
+            peerChanged = result.getOrDefault(0)
+            result.onSuccess { changed ->
+                streamTracker.finishAttempt(StreamReplicationTracker.TARGET_LAN, started, success = true)
+                // A LAN pull changed our local replica: the hub is now behind
+                // and must receive it, independent of the next LAN round.
+                if (changed > 0) streamTracker.markChange()
+            }.onFailure { error ->
+                streamTracker.finishAttempt(
+                    StreamReplicationTracker.TARGET_LAN,
+                    started,
+                    success = false,
+                    error = error.message
+                )
+                log.debug("app replication failed: {}", error.message)
+            }
+        }
+
         val replication = hubAppReplication ?: return peerChanged
-        if (peerChanged > 0) return peerChanged
         // The hub kept its own lane; when it is down it must not hold the
         // mutex the inbound peer requests wait on.
         if (!hubOpen()) return peerChanged
-        // A forced round still respects the metered guard: the user asked for
-        // a sync, not for a transfer on their mobile data.
+        // A forced round still respects the network/metered guard: the user
+        // asked for a sync, not for a transfer on their mobile data.
         if (gate?.canRunHub() == false) return peerChanged
         val now = System.currentTimeMillis()
-        if (!forceHub && now - lastHubAppRoundAt < hubAppIntervalMs) return peerChanged
+        // Crucially, LAN changes do NOT skip the hub. Each destination has
+        // its own pending state: frequent LAN edits used to postpone the hub
+        // indefinitely because the old code returned early on peerChanged>0.
+        // The hub pass runs whenever its own interval is due (or forced),
+        // even while LAN keeps moving; a change arriving during the hub round
+        // leaves it dirty for the next one.
+        if (!forceHub && !streamTracker.isDue(
+                StreamReplicationTracker.TARGET_HUB,
+                hubAppIntervalMs,
+                force = false
+            ) && now - lastHubAppRoundAt < hubAppIntervalMs
+        ) {
+            return peerChanged
+        }
         lastHubAppRoundAt = now
         gate?.markHubRound()
+        val hubStarted = streamTracker.beginAttempt(StreamReplicationTracker.TARGET_HUB)
         runCatching { replication.converge() }
-            .onFailure { log.debug("hub app replication failed: {}", it.message) }
+            .onSuccess {
+                streamTracker.finishAttempt(StreamReplicationTracker.TARGET_HUB, hubStarted, success = true)
+            }
+            .onFailure { error ->
+                streamTracker.finishAttempt(
+                    StreamReplicationTracker.TARGET_HUB,
+                    hubStarted,
+                    success = false,
+                    error = error.message
+                )
+                log.debug("hub app replication failed: {}", error.message)
+            }
         return peerChanged
     }
 
@@ -828,6 +898,7 @@ class SyncOrchestrator(
 
     companion object {
         const val LAN_PERIOD_MS = 10_000L
+        const val IDLE_RECONCILE_MS = 30_000L
         const val MAX_ATTEMPTS_PER_TICK = 3
         /** Hub rounds of the universal streams are spaced to spare the server. */
         const val HUB_APP_INTERVAL_MS = 60_000L

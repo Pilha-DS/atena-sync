@@ -232,7 +232,7 @@ fun DiagnosticsScreen(state: SyncUiState) {
                             }
                             Text(
                                 buildString {
-                                    append(humanLane(link.kind))
+                                    append(humanLane(link))
                                     append(" · ")
                                     append(link.id)
                                     append(" · score ")
@@ -328,7 +328,7 @@ private fun buildDiagnostics(state: SyncUiState): String {
         appendLine("links: ${state.status.links.size}")
         state.status.links.forEach { link ->
             appendLine(
-                "  · ${humanLane(link.kind)} …${link.peerDeviceId?.takeLast(8) ?: "—"} " +
+                "  · ${humanLane(link)} …${link.peerDeviceId?.takeLast(8) ?: "—"} " +
                     "disponível=${link.available} score=${"%.1f".format(link.score)}"
             )
         }

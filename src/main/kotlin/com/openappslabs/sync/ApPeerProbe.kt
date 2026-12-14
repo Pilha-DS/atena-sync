@@ -56,7 +56,11 @@ class ApPeerProbe(
     /** Lane when we host the AP (peer joined us). */
     private val hostedLane: TransportMethod = TransportMethod.CLIENT_AP_PC_HOST,
     /** Lane when we joined the peer's AP. */
-    private val joinedLane: TransportMethod = TransportMethod.CLIENT_AP_PHONE_HOST
+    private val joinedLane: TransportMethod = TransportMethod.CLIENT_AP_PHONE_HOST,
+    /** Sync P2P lane when we host the AP. */
+    private val hostedP2pLane: TransportMethod = TransportMethod.SYNC_P2P_AP_PC_HOST,
+    /** Sync P2P lane when we joined the peer's AP. */
+    private val joinedP2pLane: TransportMethod = TransportMethod.SYNC_P2P_AP_PHONE_HOST
 ) {
     private val log = LoggerFactory.getLogger(ApPeerProbe::class.java)
 
@@ -80,9 +84,11 @@ class ApPeerProbe(
     }
 
     suspend fun refresh() {
-        val candidates = (leases() + listOfNotNull(gateway()?.trim()))
-            .filter { it.isNotBlank() }
-            .filter { it.startsWith("$subnet.") }
+        // Leases live on the PC-hosted AP subnet; the gateway is valid for
+        // either direction (including a phone-hosted AP with another subnet).
+        val gateways = listOfNotNull(gateway()?.trim())
+            .filter { it.isNotBlank() && it != "0.0.0.0" }
+        val candidates = (leases().filter { it.startsWith("$subnet.") } + gateways)
             .distinct()
         if (candidates.isEmpty()) {
             expireStale()
@@ -101,19 +107,14 @@ class ApPeerProbe(
                 port = lanPort
             )
             peers.upsert(peer)
-            connections.upsert(
-                LinkCandidate(
-                    id = ConnectionManager.apId(deviceId),
-                    kind = LinkKind.AP,
-                    available = true,
-                    label = "$name · AP",
-                    peerHost = host,
-                    peerPort = lanPort,
-                    peerDeviceId = deviceId,
-                    batteryImpact = 3,
-                    transport = if (role() == ApManager.ROLE_CLIENT) joinedLane else hostedLane,
-                    losesWifi = false
-                )
+            val joined = role() == ApManager.ROLE_CLIENT
+            connections.upsertApPeer(
+                peerDeviceId = deviceId,
+                host = host,
+                port = lanPort,
+                label = "$name · AP",
+                clientLane = if (joined) joinedLane else hostedLane,
+                p2pLane = if (joined) joinedP2pLane else hostedP2pLane
             )
             seen[deviceId] = now
             log.info("AP peer alive: {} at {}:{}", name, host, lanPort)
@@ -127,7 +128,7 @@ class ApPeerProbe(
         seen.entries.removeIf { entry ->
             val stale = entry.value < cutoff
             if (stale) {
-                connections.remove(ConnectionManager.apId(entry.key))
+                connections.removeApPeer(entry.key)
                 log.info("AP peer gone: {}", entry.key)
             }
             stale

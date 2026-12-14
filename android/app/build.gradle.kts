@@ -52,6 +52,13 @@ android {
         }
     }
 
+    sourceSets {
+        getByName("main") {
+            // Linux and Android compile the same universal core from shared/.
+            java.srcDirs("src/main/java", "../../shared/src/main/kotlin")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

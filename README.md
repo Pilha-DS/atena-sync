@@ -10,10 +10,15 @@ usa Wi‑Fi ou celular conforme os toggles de transporte.
 
 Além das réplicas legadas (notas, agenda, timers), o daemon mantém **streams
 universais** do Protocolo v1 (um snapshot opaco por `app_id` + `atena_id`) e os
-replica **direto entre pares** na LAN ou no AP privado. Quando nenhum par local
-entrega a rodada, a mesma réplica vai para o hub — mesma convergência, mesmo
-protocolo, um único ponto de configuração. O contrato canônico está em
+replica **direto entre pares** na LAN ou no AP privado. O servidor e os clientes
+usam a fachada `AtenaSync` do `atena-sdk`, com política de rede Wi‑Fi/LAN por
+padrão e coordenação orientada a eventos (sem polling de alta frequência). O
+contrato canônico está em
 [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Connections/blob/main/PROTOCOL.md).
+
+O núcleo universal (`AppReplication`, rotas `/v1/apps`, banco e modelos) vive em
+[`shared/src/main/kotlin`](shared/src/main/kotlin) e é compilado pelo daemon
+Linux e pelo Android — não há duas implementações para divergir.
 
 ## Portas
 
@@ -24,19 +29,32 @@ protocolo, um único ponto de configuração. O contrato canônico está em
 
 ## Transportes (ligáveis/desligáveis)
 
-| id | Default | Papel |
-| --- | --- | --- |
-| `lan` | on | Peer mDNS na rede local e AP nos dois sentidos (streams universais) |
-| `ap_host` | **off** | Nós criamos o AP (`nmcli` AP+STA no PC, `LocalOnlyHotspot` no Android) |
-| `ap_join` | on | Entramos no hotspot do outro aparelho |
-| `hub_wifi` | on | Hub quando a rede não é celular (legado + streams universais) |
-| `hub_cellular` | **off** | Hub em dados móveis (legado + streams universais) |
-| `p2p_remote` | on | Direto na internet via Hub (presença + rendezvous), com relay de fallback para streams, clipboard e notificações |
-| `wifi_direct` | off | Não implementado |
-| `bluetooth` | off | Não implementado |
+Os transportes são apresentados em dois níveis: **rede** (`lan`, `ap`,
+`internet`, `wifi_direct`, `bluetooth`) e **modo** dentro dela (`p2p`,
+`client_server`, `hub`). A GUI agrupa os cards por rede e mostra o modo como
+título; a API expõe `medium`, `role`, `mediumLabel`, `roleLabel` e `label`
+(ex.: `LAN · Cliente/Servidor`) em cada `TransportDto` e em `methods[]` de
+`GET /v1/transports`.
 
-Cada peer não usa "o primeiro método disponível": os dez métodos
-(`p2p_lan`, `p2p_ap_phone_host`, `p2p_ap_pc_host`, `client_lan`,
+| Rede | Modo | Papel | id do toggle | Default |
+| --- | --- | --- | --- | --- |
+| LAN | P2P | Lane P2P própria do Sync na rede local (streams universais) | `sync_p2p_lan` | on |
+| LAN | Cliente/Servidor | Peer mDNS na rede local (streams universais) | `lan` | on |
+| AP | P2P | Lane P2P própria do Sync na rede privada | `sync_p2p_ap` | on |
+| AP | Cliente/Servidor · hospedar | Nós criamos o AP (`nmcli` AP+STA no PC, `LocalOnlyHotspot` no Android) | `ap_host` | **off** |
+| AP | Cliente/Servidor · conectar | Entramos no hotspot do outro aparelho | `ap_join` | on |
+| Internet | P2P | Direto na internet via Hub (presença + rendezvous), com relay de fallback para streams, clipboard e notificações | `p2p_remote` | on |
+| Internet | Cliente/Servidor | Não disponível: não há rota direta cliente/servidor pela internet | — | — |
+| Internet | HUB · Wi‑Fi | Hub quando a rede não é celular (legado + streams universais) | `hub_wifi` | on |
+| Internet | HUB · dados móveis | Hub em dados móveis (legado + streams universais) | `hub_cellular` | **off** |
+| Wi‑Fi Direct | P2P | Não implementado | `wifi_direct` | off |
+| Bluetooth | P2P | Não implementado | `bluetooth` | off |
+
+Os transportes P2P embarcados no SDK (`p2p_lan`, `p2p_ap_pc_host`,
+`p2p_ap_phone_host`) não aparecem no catálogo do Sync: pertencem aos apps e ao
+SDK. O catálogo do Sync mostra os transportes próprios do daemon. Cada peer não
+usa "o primeiro método disponível": os dez métodos do Sync (`sync_p2p_lan`,
+`sync_p2p_ap_pc_host`, `sync_p2p_ap_phone_host`, `client_lan`,
 `client_ap_pc_host`, `client_ap_phone_host`, `p2p_remote`, `hub`,
 `wifi_direct`, `bluetooth`) recebem pontuação da tabela de pesos, com
 histerese, permanência mínima e cooldown. Os toggles acima só dizem se o método
@@ -45,11 +63,18 @@ pode entrar na disputa. A tabela e as regras estão em
 
 A ponte com o Hub para os streams antigos (notas, agenda, timers) fica atrás de
 `ATENA_SYNC_LEGACY_HUB` (padrão `1`); para desligá-la, use
-`ATENA_SYNC_LEGACY_HUB=0`. Os streams universais seguem outra regra: replicam
-entre pares na LAN/AP em todo ciclo e só procuram o hub quando o passe local não
-moveu nada, com rodadas espaçadas (`HUB_APP_INTERVAL_MS`, 60 s) que respeitam o
-teto de dados móveis. Os apps continuam em `SERVICE` e nunca recebem URL nem
-token do hub.
+`ATENA_SYNC_LEGACY_HUB=0`. Os streams universais seguem outra regra: cada
+destino tem estado próprio de replicação (`StreamReplicationTracker`). Mudanças
+locais ou puxadas da LAN marcam o hub como pendente, mas **não** cancelam nem
+postergam a rodada do hub: ele roda quando o próprio intervalo de 60 s vence,
+mesmo com a LAN movendo a cada rodada. Uma mudança que chega durante a rodada do
+hub mantém o destino sujo para a próxima. Os apps continuam em `SERVICE` e nunca
+recebem URL nem token do hub.
+
+A política de rede do daemon é Wi‑Fi/LAN por padrão (celular, redes medidas e
+VPN/desconhecidas bloqueadas; LAN/AP e loopback continuam locais). Só habilite
+dados móveis explicitamente com `ATENA_SYNC_ALLOW_MOBILE_DATA=1`,
+`ATENA_SYNC_ALLOW_METERED=1` ou `ATENA_SYNC_ALLOW_UNKNOWN=1`.
 
 Os dois daemons precisam de tokens da **mesma conta** do hub, e o servidor
 precisa servir `/api/v1/apps` (Hub **3.0.0+**). Num hub antigo a lane não roda —
@@ -135,20 +160,27 @@ empate, o `originDeviceId` lexicograficamente maior (evita ping-pong). Um push
 que perde recebe 200 com o snapshot vencedor. `baseRevision` diferente da
 revisão local → **409** com o snapshot atual (`force: true` ignora).
 
-**Replicação em dois passes:** a cada ciclo do orquestrador, `AppReplication`
+**Replicação por destino:** a cada ciclo do orquestrador, `AppReplication`
 compara `(updatedAt, originDeviceId)` de cada stream local com cada peer e
 empurra/puxa pelo mesmo contrato, usando a escada LAN/AP existente
-(`ConnectionManager`, `PeerRegistry`, mDNS / `ApPeerProbe`). Se esse passe não
-moveu nada e o hub está configurado, um segundo passe converge a mesma réplica
-com o hub (`/api/v1/apps/…`) — a `HubAppTransport` é só um transporte a mais, o
-algoritmo é o mesmo. Nenhum protocolo novo.
+(`ConnectionManager`, `PeerRegistry`, mDNS / `ApPeerProbe`). O hub
+(`/api/v1/apps/…`) tem um segundo passe com estado próprio: cada destino
+(`lan`, `hub`) guarda sua `confirmedGeneration`, `pendingSince`, tentativas e
+último erro em `StreamReplicationTracker` (persistido no banco). Antes o
+orquestrador retornava logo que o passe LAN movia algo (`peerChanged > 0`), e
+edições frequentes na LAN podiam adiar o hub indefinidamente; agora a LAN
+sucesso confirma apenas `lan`, deixa `hub` sujo e a próxima rodada devida do hub
+acontece normalmente. A `HubAppTransport` é só um transporte a mais, o algoritmo
+é o mesmo. Nenhum protocolo novo.
 
 **Quando o round acontece:** um push ou uma remoção local (`POST`/`DELETE` em
-`/v1/apps/…`) acorda um round na hora — a escrita não fica esperando o tick de
-10 s (pares) nem o de 60 s (hub). O app também pode pedir explicitamente com
+`/v1/apps/…`) acorda um round na hora e é debounced; a escrita não fica
+esperando o tick. O app também pode pedir explicitamente com
 `POST /v1/streams/refresh`, que roda o passe de pares e força o do hub (o freio
-de rede medida continua valendo). O tick periódico segue sendo a rede de
-segurança, não o caminho normal.
+de rede medida continua valendo). O tick periódico é uma reconciliação leve
+adaptativa: cadência de 10 s logo após atividade, dobrando até 30 s em repouso
+(ou seja, 2 rodadas/min em idle em vez de 6/min). O caminho normal é evento, não
+polling; `GET /v1/status`/diagnóstico expõem o estado por destino do tracker.
 
 **Escada de verdade:** uma lane que não alcança o par devolve `null` (não lista
 vazia) e isso conta como **falha** da lane. Sem essa distinção a lane de maior
@@ -421,6 +453,11 @@ cd atena-sync
 ./gradlew installDist  # binário em build/install/atena-sync/bin/atena-sync
 ```
 
+Os testes incluem o estado por destino do `StreamReplicationTracker`: confirmação
+LAN não limpa o hub, edições LAN frequentes não adiam o hub, mudança durante a
+rodada permanece pendente, falha incrementa backoff sem confirmar e o estado
+persiste entre reinícios.
+
 GUI KDE:
 
 ```bash
@@ -648,7 +685,8 @@ Contrato do **bus universal** (instances/markers/eventos/messaging): ver
 | `GET /v1/links` | Bearer | canais ranqueados + auditoria `→`/`←` |
 | `GET /v1/peers` | Bearer | peers mDNS |
 | `POST /v1/peer/probe` | Bearer | prova ida **e** volta (peer chama de volta) |
-| `GET /v1/ap` | loopback livre; LAN com Bearer | SSID/PSK derivados + `link` de conexão (`psk`/`link` só loopback) |
+| `GET /v1/ap` | loopback livre; LAN com Bearer | status + SSID/PSK reais quando hospeda (derivados caso contrário) + `link` de conexão (`psk`/`link` só loopback) |
+| `GET`/`PUT /v1/ap/settings` | loopback livre; LAN com Bearer | liga/desliga auto-connect e define o papel (`auto`, `host`, `join`) |
 | `POST /v1/ap/up` `/down` | só loopback, root | sobe/derruba o AP privado |
 | `GET`/`PUT /v1/hub` | Bearer | fallback internet |
 | `GET`/`PUT /v1/transports` | Bearer (PUT só loopback) | toggles de transporte |
@@ -680,6 +718,29 @@ No celular: **Sync → Dispositivos → “Conectar sem senha”**. O app regist
 `WifiNetworkSuggestion` oculta com WPA3-SAE; o Android pede uma autorização única
 e depois entra sozinho.
 
+### Conexão automática e direção do AP
+
+Em **Rede privada** (celular e GUI do PC) há **Conexão automática do AP** e o
+papel deste aparelho:
+
+| Papel | Efeito |
+| --- | --- |
+| `auto` | usa os toggles de transporte (`ap_host`, `ap_join`) como antes |
+| `join` | este aparelho só entra no AP do par (celular não cria hotspot) |
+| `host` | este aparelho só hospeda o AP para o par |
+
+Com o celular em `join` e o PC hospedando, o celular entra no Wi-Fi do PC e usa
+a internet dele como ponte: o PC já sobe `hostapd` + `dnsmasq` + `ip_forward` +
+`MASQUERADE`. No sentido inverso, o PC em `join` consulta `/v1/ap` do celular
+(quando alcançável na LAN) para obter o SSID/senha do hotspot e conecta via
+`nmcli`; no Android, `host` usa `LocalOnlyHotspot` e `join` usa sugestão Wi‑Fi
+(auto-connect do sistema) ou `WifiNetworkSpecifier` com `bindProcessToNetwork`
+na conexão manual, sem criar AP próprio.
+
+Limitações do auto-host no PC: o `ap up` continua exigindo root (hostapd,
+iptables, sysctl), então o daemon precisa rodar elevado ou o AP deve ser
+levantado com `sudo atena-sync ap up`; o auto-join do PC roda como usuário.
+
 ### Link de conexão (`atena-sync://join`)
 
 `GET /v1/ap` devolve um `link` pronto (só loopback, porque carrega o token):
@@ -706,10 +767,11 @@ Limites:
 
 - o rádio precisa aceitar AP+STA no **mesmo canal**; canal DFS (5 GHz 52–64,
   100–144) não sobe AP no `mt7921` — o comando recusa com mensagem clara;
-- Android não consegue hospedar esse AP (SDK não expõe SSID/senha), então o PC
-  é o anfitrião e o celular o cliente;
-- o AP **não** sobe sozinho no boot: rode `atena-sync ap up` depois de conectar o PC
-  na rede; `ap down` remove interface, NAT e regras de firewall.
+- o AP derivado do token (SSID/senha fixos) só é hospedado pelo PC; o Android
+  hospeda via `LocalOnlyHotspot` com credenciais geradas pelo sistema;
+- com a **Conexão automática do AP** ligada, o daemon tenta hospedar/entrar
+  periodicamente; no PC o auto-host ainda depende de root;
+- `ap down` remove interface, NAT e regras de firewall.
 
 ## Auditoria ida/volta
 
@@ -741,6 +803,9 @@ vez de passar despercebido. A GUI e o app mostram `→`/`←` por dispositivo.
 | `ATENA_SYNC_DISABLE_MDNS` | off | desliga discovery |
 | `ATENA_SYNC_TRANSPORTS` | `lan,hub_wifi` | bootstrap dos toggles |
 | `ATENA_SYNC_LEGACY_HUB` | `1` | ponte Hub dos streams antigos; `0` desliga |
+| `ATENA_SYNC_ALLOW_MOBILE_DATA` | `0` | permite rotas celulares (padrão bloqueia) |
+| `ATENA_SYNC_ALLOW_METERED` | `0` | permite Wi‑Fi/Ethernet marcada como medida pelo SO |
+| `ATENA_SYNC_ALLOW_UNKNOWN` | `0` | permite VPN/rotas sem classificação confiável |
 | `ATENA_MAX_SNAPSHOT_KB` | `8192` | teto de um snapshot de stream universal |
 | `ATENA_MAX_BLOB_MB` | `256` | teto de um arquivo de stream |
 | `ATENA_SYNC_NOTIFICATIONS` | `1` | liga/desliga espelhamento de notificações; `0` desliga |

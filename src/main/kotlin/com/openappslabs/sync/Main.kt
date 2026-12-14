@@ -19,6 +19,7 @@ package com.openappslabs.sync
 import com.openappslabs.atena.sdk.discovery.JvmNetworkFacts
 import com.openappslabs.atena.sdk.discovery.httpBaseUrl
 import com.openappslabs.atena.sdk.hub.HubRendezvousClient
+import com.openappslabs.atena.sdk.network.NetworkPolicy
 import com.openappslabs.atena.sdk.selection.SelectorSnapshot
 import com.openappslabs.atena.sdk.selection.TransportSelector
 import com.openappslabs.atena.sdk.selection.TransportWeights
@@ -89,7 +90,8 @@ fun main(args: Array<String>) {
         lanPort = config.lanPort,
         ownDeviceId = { database.deviceId() },
         gateway = { defaultGatewayIpv4() },
-        leaseFile = runCatching { apManager.leaseFile }.getOrNull()
+        leaseFile = runCatching { apManager.leaseFile }.getOrNull(),
+        role = { apManager.status().role }
     )
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     // Universal streams (Atena Protocol v1): the local replica and the peer
@@ -114,6 +116,16 @@ fun main(args: Array<String>) {
             }
         )
     }
+    val networkPolicy = com.openappslabs.atena.sdk.network.NetworkPolicy(
+        allowMobileData = config.allowMobileData,
+        allowMetered = config.allowMetered,
+        allowUnknown = config.allowUnknownNetwork
+    )
+    val facts = JvmNetworkFacts()
+    val replicationNetworkGate = com.openappslabs.atena.sdk.network.NetworkGate(
+        policy = { networkPolicy },
+        facts = facts
+    )
     val appReplication = AppReplication(
         peers = peers,
         store = appStreamStore,
@@ -122,7 +134,8 @@ fun main(args: Array<String>) {
             ApAppTransport(remote) { database.authToken() },
             remoteTransport
         ),
-        activity = activity
+        activity = activity,
+        networkGate = replicationNetworkGate
     )
     // Universal streams over the hub: the daemon keeps the same replica on the
     // server so a device that is away from the LAN still converges. The apps
@@ -137,7 +150,8 @@ fun main(args: Array<String>) {
                 hubToken = { database.hubToken() }
             )
         ),
-        activity = activity
+        activity = activity,
+        networkGate = replicationNetworkGate
     )
     // Clipboard: local table + content-addressed blobs; the watcher mirrors
     // the desktop clipboard and the sync moves entries to/from peers.
@@ -238,7 +252,11 @@ fun main(args: Array<String>) {
     )
     // Metered guard + heavy outbox: both are driven by the interface the lane
     // really uses, never by "mobile data is on".
-    val gate = SyncGate(network = JvmNetworkFacts(), weights = { policy.weights() })
+    val gate = SyncGate(
+        network = facts,
+        weights = { policy.weights() },
+        policy = { networkPolicy }
+    )
     val heavyQueue = HeavyTransferQueue(
         database = database,
         gate = gate,
@@ -271,6 +289,16 @@ fun main(args: Array<String>) {
     // only lives there must enter the stream before the peers converge.
     LegacyAgendaImport(database, appStreamStore).runOnce()
     orchestrator.start()
+    val apAuto = ApAutoConnect(
+        database = database,
+        policy = policy,
+        apManager = apManager,
+        peers = peers,
+        remote = remote,
+        scope = scope,
+        ownDeviceId = { database.deviceId() }
+    )
+    apAuto.start()
 
     // Presence + relay inbox: the daemon's half of remote P2P.
     val remoteAgent = RemotePeerAgent(
@@ -389,6 +417,7 @@ fun main(args: Array<String>) {
 
     Runtime.getRuntime().addShutdownHook(thread(start = false) {
         log.info("shutting down")
+        apAuto.stop()
         orchestrator.stop()
         remoteAgent.stop()
         relayClipboard.stop()

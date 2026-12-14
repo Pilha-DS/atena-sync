@@ -180,4 +180,19 @@ class ConnectionManagerTest {
         now += 30_000L
         assertEquals(TransportMethod.CLIENT_LAN.id, manager.planFor("phone", SyncOperation.JOTTER_TEXT, now).selected)
     }
+
+    @Test
+    fun `lan discovery exposes the sync p2p lane with its own toggle`() {
+        val manager = manager()
+        manager.upsertLanPeer("phone", "192.168.0.20", 8787, "Phone")
+
+        assertEquals(2, manager.all().size)
+        val p2p = manager.all().first { it.method == TransportMethod.SYNC_P2P_LAN }
+        assertEquals(LinkKind.LAN, p2p.kind)
+        assertEquals(TransportMethod.SYNC_P2P_LAN.id, manager.planFor("phone", SyncOperation.JOTTER_TEXT, now).selected)
+
+        manager.policy().apply(mapOf(TransportPolicy.ID_SYNC_P2P_LAN to false))
+        val fallback = manager.planFor("phone", SyncOperation.JOTTER_TEXT, now + 1_000L)
+        assertEquals(TransportMethod.CLIENT_LAN.id, fallback.selected)
+    }
 }

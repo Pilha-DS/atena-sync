@@ -36,12 +36,14 @@ import com.openappslabs.sync.ui.components.AtCard
 import com.openappslabs.sync.ui.components.AtIcons
 import com.openappslabs.sync.ui.components.ButtonVariant
 import com.openappslabs.sync.ui.components.CardDivider
+import com.openappslabs.sync.ui.components.FilterChip
 import com.openappslabs.sync.ui.components.IconBadge
 import com.openappslabs.sync.ui.components.KeyValueRow
 import com.openappslabs.sync.ui.components.ScreenScaffold
 import com.openappslabs.sync.ui.components.SectionHeader
 import com.openappslabs.sync.ui.components.SettingRow
 import com.openappslabs.sync.ui.components.StatusPill
+import com.openappslabs.sync.ui.components.ToggleRow
 import com.openappslabs.sync.ui.components.Tone
 import com.openappslabs.sync.ui.theme.Atena
 import com.openappslabs.sync.ui.theme.Spacing
@@ -60,6 +62,59 @@ fun PrivateNetworkScreen(state: SyncUiState) {
         subtitle = "Conexão automática — o usuário não digita senha",
         onBack = { state.settingsRoute = SettingsRoute.Root }
     ) {
+        item("auto") {
+            AtCard(Modifier.fillMaxWidth(), padding = 0.dp) {
+                ToggleRow(
+                    title = "Conexão automática do AP",
+                    description = "O daemon sobe ou entra na rede privada conforme o papel escolhido.",
+                    checked = state.apSettings.autoConnect,
+                    onCheckedChange = { state.setApAutoConnect(it) },
+                    enabled = !state.busy,
+                    icon = AtIcons.Wifi
+                )
+                CardDivider()
+                Column(
+                    Modifier.padding(Spacing.lg),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+                ) {
+                    Text(
+                        "Papel neste dispositivo",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.text
+                    )
+                    Text(
+                        apRoleDescription(state.apSettings.role),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textMuted
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                        FilterChip(
+                            "Automático",
+                            selected = state.apSettings.role == "auto",
+                            onClick = { state.setApRoleMode("auto") }
+                        )
+                        FilterChip(
+                            "Só hospedar",
+                            selected = state.apSettings.role == "host",
+                            onClick = { state.setApRoleMode("host") }
+                        )
+                        FilterChip(
+                            "Só conectar",
+                            selected = state.apSettings.role == "join",
+                            onClick = { state.setApRoleMode("join") }
+                        )
+                    }
+                    Text(
+                        "Exemplo: no celular, “Só conectar” entra no AP do PC sem criar AP próprio. " +
+                            "Quando o celular entra no AP do PC, o PC faz NAT e o celular usa a internet " +
+                            "dele como ponte. “Só hospedar” faz o inverso.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textMuted
+                    )
+                }
+            }
+        }
+
         item("state") {
             AtCard(
                 Modifier.fillMaxWidth(),
@@ -81,7 +136,12 @@ fun PrivateNetworkScreen(state: SyncUiState) {
                         )
                         Text(
                             if (ap.implemented) {
-                                if (ap.active) "Hospedada por este dispositivo" else "Pronta para ser hospedada"
+                                when {
+                                    !ap.active -> "Pronta para conectar ou hospedar"
+                                    ap.role == "client" -> "Conectado ao AP do outro dispositivo"
+                                    ap.role == "host" -> "Hospedada por este dispositivo"
+                                    else -> "Ativa"
+                                }
                             } else {
                                 "Hospedagem indisponível neste daemon"
                             },
@@ -97,7 +157,22 @@ fun PrivateNetworkScreen(state: SyncUiState) {
                 Spacer(Modifier.height(14.dp))
                 CardDivider()
                 Spacer(Modifier.height(12.dp))
-                KeyValueRow("Responsável", if (ap.active) "Este dispositivo" else "Nenhum")
+                KeyValueRow(
+                    "Responsável",
+                    when {
+                        ap.active && ap.role == "client" -> "Outro dispositivo (você entrou no AP dele)"
+                        ap.active && ap.role == "host" -> "Este dispositivo"
+                        else -> "Nenhum"
+                    }
+                )
+                KeyValueRow(
+                    "Papel efetivo",
+                    when (state.apSettings.effectiveRole) {
+                        "host" -> "Hospedar"
+                        "join" -> "Conectar"
+                        else -> "Desligado"
+                    }
+                )
                 KeyValueRow("Rede (SSID)", ap.ssid.ifBlank { "—" }, mono = true)
                 KeyValueRow(
                     "Chave (PSK)",
@@ -244,6 +319,12 @@ fun PrivateNetworkScreen(state: SyncUiState) {
             }
         }
     }
+}
+
+private fun apRoleDescription(role: String): String = when (role) {
+    "host" -> "Este dispositivo hospeda o AP e não entra no AP do outro."
+    "join" -> "Entra no AP do outro e não cria AP próprio."
+    else -> "Segue os toggles de hospedar/conectar; PC tende a hospedar e celular a entrar."
 }
 
 @Composable

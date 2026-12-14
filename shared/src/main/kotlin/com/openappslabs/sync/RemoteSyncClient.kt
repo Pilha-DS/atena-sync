@@ -86,6 +86,26 @@ class RemoteSyncClient {
         }.getOrDefault(false)
     }
 
+    /** Reads a paired peer's private AP info, authenticated by the pairing token. */
+    suspend fun apInfo(baseUrl: String, token: String, peerId: String = ""): ApInfoResponse? =
+        runCatching {
+            val query = if (peerId.isNotBlank()) {
+                "?peer=" + java.net.URLEncoder.encode(peerId, "UTF-8")
+            } else {
+                ""
+            }
+            val response = http.get("${baseUrl.trimEnd('/')}/v1/ap$query") {
+                timeout {
+                    connectTimeoutMillis = 1_000
+                    requestTimeoutMillis = 2_000
+                }
+                if (token.isNotBlank()) {
+                    header(HttpHeaders.Authorization, "Bearer $token")
+                }
+            }
+            if (response.status.value !in 200..299) null else response.body<ApInfoResponse>()
+        }.getOrNull()
+
     /**
      * Two-way reachability: asks the peer to call us back so both directions
      * are exercised. Falls back to a one-way ping on older peers that do not
