@@ -449,7 +449,9 @@ data class ClipboardItemDto(
     val createdAt: Long = 0L,
     val applied: Boolean = false,
     val skipped: Boolean = false,
-    val blobs: List<ClipboardBlobDto> = emptyList()
+    val blobs: List<ClipboardBlobDto> = emptyList(),
+    /** Monotonic cursor sequence supplied by the source; older peers send 0. */
+    val syncSeq: Long = 0L
 ) {
     /**
      * Every file payload of the item. Older peers only fill [blobId], so the
@@ -577,7 +579,13 @@ data class RelayClipBlobFrame(
     val offset: Long = 0L,
     val total: Long = 0L,
     /** Base64 of the slice, sized to fit one hub frame. */
-    val data: String = ""
+    val data: String = "",
+    /** Stable transfer id; older peers omit it and we fall back to [blobId]. */
+    val transferId: String = "",
+    /** Negotiated chunk size in bytes; 0 means the legacy 128 KiB protocol. */
+    val chunkSize: Int = 0,
+    /** Transfer protocol version; old frames decode as 1. */
+    val protocol: Int = 1
 )
 
 /** One notification entry (`notifitem`). */
@@ -600,6 +608,14 @@ data class RelayCatchUpFrame(
     val sinceNotifications: Long = 0L,
     val missingBlobs: List<String> = emptyList(),
     val haveItemIds: List<String> = emptyList(),
-    val haveNotificationIds: List<String> = emptyList()
+    val haveNotificationIds: List<String> = emptyList(),
+    /** Transfer protocol version; old frames decode as 1. */
+    val protocol: Int = 1,
+    /** Content this receiver already validated and persisted. */
+    val verifiedBlobs: List<String> = emptyList(),
+    /** Items whose payloads are validated and stored locally. */
+    val verifiedItems: List<String> = emptyList(),
+    /** Exact missing intervals for interrupted incoming transfers. */
+    val missingTransfers: List<RelayMissingTransfer> = emptyList()
 )
 

@@ -156,6 +156,8 @@ fun main(args: Array<String>) {
     // Clipboard: local table + content-addressed blobs; the watcher mirrors
     // the desktop clipboard and the sync moves entries to/from peers.
     val blobStore = BlobStore(config.dataDir)
+    val transferState = TransferStateStore(config.dataDir.resolve("transfer-state.json"))
+    blobStore.addReferenceProvider { transferState.protectedBlobIds() }
     val clipboardService = ClipboardService(
         database = database,
         blobs = blobStore,
@@ -179,7 +181,8 @@ fun main(args: Array<String>) {
         blobs = blobStore,
         applier = clipboardWatcher,
         config = config,
-        scope = scope
+        scope = scope,
+        transferState = transferState
     )
     lateinit var notificationSync: NotificationSync
     val notificationService = NotificationService(
@@ -336,7 +339,8 @@ fun main(args: Array<String>) {
         config = config,
         scope = scope,
         hub = { remoteAgent.hubClient() },
-        metered = { gate.facts().let { it.cellular || it.metered } }
+        metered = { gate.facts().let { it.cellular || it.metered } },
+        state = transferState
     )
     remoteAgent.attachRelay(relayClipboard)
     clipboardSync.attachRelay(relayClipboard)

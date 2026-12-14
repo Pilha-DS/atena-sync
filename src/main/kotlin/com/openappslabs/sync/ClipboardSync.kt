@@ -18,6 +18,7 @@ package com.openappslabs.sync
 
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.content.LocalFileContent
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
@@ -28,12 +29,13 @@ import io.ktor.client.request.parameter
 import io.ktor.client.request.post
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsBytes
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -63,10 +65,20 @@ class ClipboardSync(
     private val applier: ClipboardApplier?,
     private val config: Config,
     private val scope: CoroutineScope,
+    private val transferState: TransferStateStore = TransferStateStore(config.dataDir.resolve("transfer-state.json")),
+    /** Test seam: persists the pull cursor. Must succeed before memory advances. */
+    private val persistCursor: (peerDeviceId: String, cursor: Long, stream: String) -> Unit = { peer, cursor, stream ->
+        database.setPeerPullCursor(peer, cursor, stream)
+    },
+    private val clock: () -> Long = { System.currentTimeMillis() },
     private val http: HttpClient = defaultClient()
 ) {
     private val log = LoggerFactory.getLogger(ClipboardSync::class.java)
     private val cursors = HashMap<String, Long>()
+
+    init {
+        blobs.addReferenceProvider { transferState.protectedBlobIds() }
+    }
 
     /** Hub relay: the only lane when the peer is on another network. */
     @Volatile
@@ -123,9 +135,14 @@ class ClipboardSync(
         }
     }
 
-    private suspend fun pullAll() {
+    internal suspend fun pullAll() {
         if (clipboard.isPaused()) return
         val ownId = database.deviceId()
+        transferState.pruneFailedItems(clock(), TransferStateStore.DEFAULT_FAILED_RETENTION_MS)
+        // Recovery of failed items is separate from processing new items: a
+        // suspended payload never stops the queue from advancing.
+        runCatching { retryFailedItems(peers.all(), ownId) }
+            .onFailure { log.debug("failed clipboard item recovery error: {}", it.message) }
         for (peer in peers.all()) {
             val base = baseUrl(peer)
             val since = cursorFor(peer.deviceId)
@@ -158,8 +175,9 @@ class ClipboardSync(
                 val local = ensureLocalBlob(base, item)
                 if (local == null) {
                     // Blob indisponível agora: tenta de novo depois. Se o
-                    // payload sumiu de vez, desiste para não travar a fila.
-                    if (!giveUpOnBlob(item.itemId)) break
+                    // payload sumiu de vez, desiste para não travar a fila,
+                    // mas mantém o registro recuperável no estado durável.
+                    if (!giveUpOnBlob(peer.deviceId, item)) break
                     consumed++
                     continue
                 }
@@ -179,25 +197,83 @@ class ClipboardSync(
                 val applied = applier?.applyRemote(last) ?: false
                 if (applied) clipboard.markApplied(last.itemId)
             }
-            if (consumed > 0L) rememberCursor(peer.deviceId, since + consumed)
+            if (consumed > 0L) {
+                val consumedItems = body.items.take(consumed.toInt())
+                val lastSeq = consumedItems.lastOrNull()?.syncSeq?.takeIf { it > 0L }
+                val nextCursor = maxOf(since, lastSeq ?: (since + consumed))
+                rememberCursor(peer.deviceId, nextCursor)
+            }
+        }
+    }
+
+    /** Retries recoverable clipboard failures independently of new items. */
+    private suspend fun retryFailedItems(peerList: List<DiscoveredPeer>, ownId: String) {
+        if (peerList.isEmpty()) return
+        val now = clock()
+        for (peer in peerList) {
+            val base = baseUrl(peer)
+            for (failed in transferState.failedItems(peer.deviceId)) {
+                if (now < failed.nextRetryAt) continue
+                val item = failed.item
+                if (item.originDeviceId == ownId) {
+                    transferState.removeFailedItem(peer.deviceId, item.itemId)
+                    continue
+                }
+                val local = ensureLocalBlob(base, item)
+                if (local == null) {
+                    transferState.recordFailedItem(
+                        peer.deviceId,
+                        item,
+                        failed.attempts + 1,
+                        "blob still unavailable",
+                        clock()
+                    )
+                    continue
+                }
+                val recorded = clipboard.publish(local).item
+                transferState.removeFailedItem(peer.deviceId, item.itemId)
+                blobFailures.remove(item.itemId)
+                if (!recorded.applied && config.clipboardAutoApply &&
+                    clipboard.isNewestRemote(recorded.itemId, ownId)
+                ) {
+                    val applied = applier?.applyRemote(recorded) ?: false
+                    if (applied) clipboard.markApplied(recorded.itemId)
+                }
+            }
         }
     }
 
     /** Cursor persistido: um restart não deve refazer o pull e reaplicar o histórico. */
-    private fun cursorFor(peerDeviceId: String): Long =
+    internal fun cursorFor(peerDeviceId: String): Long =
         cursors[peerDeviceId] ?: database.peerPullCursor(peerDeviceId, SyncStreams.CLIPBOARD)
 
-    private fun rememberCursor(peerDeviceId: String, cursor: Long) {
+    /**
+     * Persists first and only then updates memory. A failing SQLite write
+     * leaves the in-memory cursor at the durable value, so no item is skipped.
+     */
+    internal fun rememberCursor(peerDeviceId: String, cursor: Long) {
+        persistCursor(peerDeviceId, cursor, SyncStreams.CLIPBOARD)
         cursors[peerDeviceId] = cursor
-        database.setPeerPullCursor(peerDeviceId, cursor, SyncStreams.CLIPBOARD)
     }
 
-    /** Conta falhas seguidas do mesmo blob; a partir do limite, o item é dado por perdido. */
-    private fun giveUpOnBlob(itemId: String): Boolean {
+    /**
+     * Counts consecutive failures for an item. At the limit the item stops
+     * blocking the queue, but a recoverable failure record is persisted.
+     */
+    private fun giveUpOnBlob(peerDeviceId: String, item: ClipboardItemDto): Boolean {
+        val itemId = item.itemId
         val attempts = (blobFailures[itemId] ?: 0) + 1
         blobFailures[itemId] = attempts
         if (attempts < MAX_BLOB_ATTEMPTS) return false
-        log.warn("clipboard item {} skipped: blob unavailable after {} attempts", itemId, attempts)
+        blobFailures.remove(itemId)
+        transferState.recordFailedItem(
+            peerDeviceId,
+            item,
+            attempts,
+            "blob unavailable",
+            clock()
+        )
+        log.warn("clipboard item {} suspended after {} attempts; kept for recovery", itemId, attempts)
         return true
     }
 
@@ -213,11 +289,25 @@ class ClipboardSync(
                 }
             }.getOrNull() ?: return null
             if (response.status != HttpStatusCode.OK) return null
-            val bytes = runCatching { response.bodyAsBytes() }.getOrNull() ?: return null
-            val stored = blobs.put(bytes, blob.blobId).isSuccess
+            val stored = runCatching {
+                response.bodyAsChannel().toInputStream().use { input ->
+                    blobs.putStream(input, blob.blobId).getOrThrow()
+                }
+            }.isSuccess
             if (!stored) {
-                log.warn("blob {} from {} is corrupt", blob.blobId, base)
+                log.warn("blob {} from {} is corrupt or unreadable", blob.blobId, base)
                 return null
+            }
+            // The blob arrived (and was hash-validated) through the direct
+            // lane: mark any matching relay transfer completed so the Hub
+            // lane does not keep requesting its missing intervals.
+            runCatching {
+                transferState.noteIncomingValidated(
+                    blob.blobId,
+                    blobs.size(blob.blobId),
+                    RelayClipboard.CHUNK_BYTES,
+                    clock()
+                )
             }
         }
         return item
@@ -233,13 +323,11 @@ class ClipboardSync(
         for (blob in item.fileBlobs()) {
             if (blob.blobId.isBlank()) continue
             val file = blobs.path(blob.blobId) ?: return null
-            val bytes = Files.readAllBytes(file)
             val response = runCatching {
                 http.post("$base/v1/blobs") {
                     token()
                     header("X-Atena-Sha256", blob.blobId)
-                    contentType(ContentType.Application.OctetStream)
-                    setBody(bytes)
+                    setBody(LocalFileContent(file.toFile(), ContentType.Application.OctetStream))
                     timeout { requestTimeoutMillis = 60_000 }
                 }
             }.getOrNull() ?: return null

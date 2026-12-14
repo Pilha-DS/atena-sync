@@ -34,6 +34,13 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
     private val log = LoggerFactory.getLogger(BlobStore::class.java)
     val dir: Path = dataDir.resolve("blobs")
 
+    /** Extra dynamic references (pending transfers, recoverable failures). */
+    private val referenceProviders = java.util.concurrent.CopyOnWriteArrayList<() -> Set<String>>()
+
+    fun addReferenceProvider(provider: () -> Set<String>) {
+        referenceProviders += provider
+    }
+
     init {
         Files.createDirectories(dir)
     }
@@ -64,6 +71,59 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
 
     fun exists(id: String): Boolean = path(id) != null
 
+    /** Streams the file and checks that its SHA-256 still matches its id. */
+    fun verify(id: String): Boolean {
+        val file = path(id) ?: return false
+        return runCatching {
+            val digest = MessageDigest.getInstance("SHA-256")
+            Files.newInputStream(file).use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            actual.equals(id, ignoreCase = true)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Streaming insert: hashes while writing to a temporary file, checks the
+     * expected id, then atomically moves the validated file into place.
+     */
+    fun putStream(input: java.io.InputStream, expectedId: String = ""): Result<String> = runCatching {
+        Files.createDirectories(dir)
+        val tmp = Files.createTempFile(dir, "blob-", ".part")
+        val digest = MessageDigest.getInstance("SHA-256")
+        try {
+            Files.newOutputStream(tmp).use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                    output.write(buffer, 0, read)
+                }
+            }
+            val id = digest.digest().joinToString("") { "%02x".format(it) }
+            if (expectedId.isNotBlank() && !expectedId.equals(id, ignoreCase = true)) {
+                error("sha256 mismatch: announced $expectedId, got $id")
+            }
+            val target = dir.resolve(id)
+            if (Files.exists(target)) {
+                Files.deleteIfExists(tmp)
+            } else {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            }
+            id
+        } catch (error: Throwable) {
+            runCatching { Files.deleteIfExists(tmp) }
+            throw error
+        }
+    }
+
     /** Drops the bytes of [id]; the caller already checked no name uses it. */
     fun remove(id: String) {
         if (!isValidId(id)) return
@@ -91,6 +151,10 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
         now: Long = System.currentTimeMillis()
     ) {
         runCatching {
+            val protected = referenced.toMutableSet()
+            for (provider in referenceProviders) {
+                runCatching { provider() }.getOrNull()?.let { protected += it }
+            }
             val files = Files.list(dir).use { stream -> stream.toList() }
                 .filter { Files.isRegularFile(it) }
                 .map { it to Files.getLastModifiedTime(it).toMillis() }
@@ -98,7 +162,7 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
             var total = files.sumOf { Files.size(it.first) }
             for ((file, modified) in files) {
                 val id = file.fileName.toString()
-                if (id in referenced) continue
+                if (id in protected || id.substringBefore(".part") in protected) continue
                 // Órfão só sai depois da carência: o par que estava offline
                 // ainda pode estar puxando o payload de um item recém-podado.
                 val orphanTooOld = now - modified >= orphanGraceMs

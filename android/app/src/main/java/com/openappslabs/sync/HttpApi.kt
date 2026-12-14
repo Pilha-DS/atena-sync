@@ -16,6 +16,7 @@
 
 package com.openappslabs.sync
 
+import io.ktor.utils.io.jvm.javaio.toInputStream
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
@@ -979,15 +980,19 @@ fun Application.configureSyncApi(
                 return@post
             }
             val announced = call.request.header("X-Atena-Sha256").orEmpty()
-            val bytes = call.receiveChannel().toByteArray()
-            if (bytes.isEmpty()) {
-                call.respond(HttpStatusCode.BadRequest, ErrorResponse("empty body"))
-                return@post
+            val stored = runCatching {
+                val id = store.putStream(call.receiveChannel().toInputStream(), announced).getOrThrow()
+                id to store.size(id)
             }
-            runCatching { store.put(bytes, announced).getOrThrow() }
-                .onSuccess { id ->
+            stored
+                .onSuccess { (id, size) ->
+                    if (size <= 0L) {
+                        store.remove(id)
+                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("empty body"))
+                        return@onSuccess
+                    }
                     store.collect()
-                    call.respond(BlobUploadResponse(id = id, sizeBytes = bytes.size.toLong()))
+                    call.respond(BlobUploadResponse(id = id, sizeBytes = size))
                 }
                 .onFailure {
                     call.respond(HttpStatusCode.BadRequest, ErrorResponse(it.message ?: "blob rejected"))

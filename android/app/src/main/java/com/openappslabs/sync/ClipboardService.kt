@@ -164,6 +164,17 @@ class ClipboardService(
         )
     }
 
+    fun findItem(itemId: String): ClipboardItemDto? = database.read { connection ->
+        connection.query(
+            """
+            SELECT sync_seq, item_id, kind, text, blob_id, file_name, mime_type,
+                   size_bytes, origin_device_id, origin_name, created_at, applied, skipped
+            FROM clipboard_items WHERE item_id = ?
+            """.trimIndent(),
+            itemId
+        ) { connection.readItem(it) }
+    }
+
     fun isPaused(): Boolean = database.read { connection -> paused(connection) }
 
     fun setPaused(value: Boolean) {
@@ -312,6 +323,7 @@ class ClipboardService(
         createdAt = row.getLong(11),
         applied = row.getInt(12) != 0,
         skipped = row.getInt(13) != 0,
+        syncSeq = row.getLong(1),
         blobs = queryList(
             """
             SELECT blob_id, file_name, mime_type, size_bytes

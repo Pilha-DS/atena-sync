@@ -150,6 +150,8 @@ class AndroidServer(private val context: Context) : AutoCloseable {
         // IME, where Android still permits it.
         val blobs = BlobStore(config.dataDir)
         blobStore = blobs
+        val transferState = TransferStateStore(config.dataDir.resolve("transfer-state.json"))
+        blobs.addReferenceProvider { transferState.protectedBlobIds() }
         val clipboard = ClipboardService(
             database = db,
             blobs = blobs,
@@ -166,7 +168,8 @@ class AndroidServer(private val context: Context) : AutoCloseable {
             blobs = blobs,
             applier = applier,
             config = config,
-            scope = scope
+            scope = scope,
+            transferState = transferState
         )
         clipboardSync = sync
         val notifService = NotificationService(
@@ -385,7 +388,8 @@ class AndroidServer(private val context: Context) : AutoCloseable {
             config = config,
             scope = scope,
             hub = { agent.hubClient() },
-            metered = { NetworkDetector.current() == NetworkKind.CELLULAR }
+            metered = { NetworkDetector.current() == NetworkKind.CELLULAR },
+            state = transferState
         ).also { relay ->
             agent.attachRelay(relay)
             sync.attachRelay(relay)
