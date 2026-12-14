@@ -105,12 +105,20 @@ class TransferConsistencyTest {
     private class Device(
         val id: String,
         val root: Path,
-        val network: TestNetwork
+        val network: TestNetwork,
+        clock: () -> Long = { System.currentTimeMillis() }
     ) {
         val dir: Path = root.resolve(id)
         val db = Database(dir.resolve("atena-sync.db")).also { it.init("token-$id", id) }
         val blobs = BlobStore(dir)
-        val state = TransferStateStore(dir.resolve("transfer-state.json"))
+        /** Test seam to inject durable-write failures at runtime. */
+        @Volatile
+        var failStateWrites: Boolean = false
+        val state = TransferStateStore(
+            dir.resolve("transfer-state.json"),
+            clock = clock,
+            failWrites = { failStateWrites }
+        )
         val scope = CoroutineScope(Dispatchers.Unconfined)
         val peers = PeerRegistry()
         val clipboard = ClipboardService(db, blobs, history = 1000, maxBytes = 64L * 1024 * 1024)
@@ -155,8 +163,14 @@ class TransferConsistencyTest {
         }
     }
 
-    private fun newDevice(id: String, root: Path, network: TestNetwork, register: Boolean = true): Device =
-        Device(id, root, network).also { if (!register) network.remove(id) }
+    private fun newDevice(
+        id: String,
+        root: Path,
+        network: TestNetwork,
+        register: Boolean = true,
+        clock: () -> Long = { System.currentTimeMillis() }
+    ): Device =
+        Device(id, root, network, clock).also { if (!register) network.remove(id) }
 
     private fun link(a: Device, b: Device) {
         a.db.addPairedDevice(b.id)
@@ -985,5 +999,410 @@ class TransferConsistencyTest {
         assertEquals(1, Files.list(receiver.blobs.dir).use { it.toList().size })
         assertEquals(1, receiver.clipboard.listSince(0L, 100).items.count { it.itemId == item.itemId })
         assertReceiverValidated(receiver, sha, bytes)
+    }
+
+
+    // --- Auditoria complementar: integridade, durabilidade e retenção ------
+
+    @Test
+    fun corruptExistingBlobIsReplacedByPutAndPutStream() {
+        val root = createTempDirectory("blob-corrupt-replace")
+        val blobs = BlobStore(root)
+        val bytes = payload(4096, seed = 11)
+        val sha = blobs.put(bytes, blobs.sha256(bytes)).getOrThrow()
+        val file = blobs.path(sha)!!
+
+        fun corrupt() {
+            Files.write(file, ByteArray(bytes.size) { 0x2A })
+            Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 5000))
+        }
+
+        corrupt()
+        assertFalse(blobs.verify(sha))
+        assertFalse(blobs.isIntact(sha))
+        assertEquals(sha, blobs.put(bytes, sha).getOrThrow())
+        assertTrue(blobs.verify(sha))
+        assertTrue(blobs.isIntact(sha))
+
+        corrupt()
+        assertFalse(blobs.isIntact(sha))
+        assertEquals(
+            sha,
+            blobs.putStream(java.io.ByteArrayInputStream(bytes), sha).getOrThrow()
+        )
+        assertTrue(blobs.verify(sha))
+        assertTrue(blobs.isIntact(sha))
+    }
+
+    @Test
+    fun verifiedIncomingFileCorruptedLaterIsDetectedAndRecovered() {
+        val root = createTempDirectory("transfer-corrupt-after-verify")
+        val network = TestNetwork()
+        val sender = newDevice("sender", root, network)
+        val receiver = newDevice("receiver", root, network)
+        link(sender, receiver)
+        val bytes = payload(4 * chunk, seed = 13)
+        val item = fileItem(sender, bytes)
+        val sha = item.blobId
+
+        publishFrom(sender, item)
+        assertReceiverValidated(receiver, sha, bytes)
+        assertSenderVerified(sender, receiver.id, item.itemId, sha)
+        val initialBlobs = blobFrames(network, sender.id).size
+
+        val file = receiver.blobs.path(sha)!!
+        Files.write(file, ByteArray(bytes.size) { 0x33 })
+        Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 5000))
+        assertFalse(receiver.blobs.isIntact(sha))
+
+        // Block the repair payload so the invalidation itself is observable.
+        network.transform = { from, _, kind, _ ->
+            if (from == sender.id && kind == RelayClipboard.KIND_BLOB) Action.Drop else Action.Pass
+        }
+        kotlinx.coroutines.runBlocking { receiver.relay.pollOnce() }
+        assertFalse(receiver.state.incoming(sha)?.verified == true)
+        assertFalse(sender.state.outgoing(receiver.id, sha)?.verified == true)
+        assertTrue(receiver.state.missingIncomingRanges(sha).isNotEmpty())
+        assertTrue(blobFrames(network, sender.id).size > initialBlobs, "sender must be asked to resend")
+
+        network.transform = null
+        val before = blobFrames(network, sender.id).size
+        kotlinx.coroutines.runBlocking { receiver.relay.pollOnce() }
+        val after = blobFrames(network, sender.id).size
+
+        assertTrue(after > before)
+        assertReceiverValidated(receiver, sha, bytes)
+        assertSenderVerified(sender, receiver.id, item.itemId, sha)
+        assertTrue(receiver.blobs.isIntact(sha))
+    }
+
+    @Test
+    fun persistenceFailureBeforeFinalAckPreventsFalseVerificationAndRecovers() {
+        val root = createTempDirectory("transfer-persist-before-ack")
+        val network = TestNetwork()
+        val sender = newDevice("sender", root, network)
+        val receiver = newDevice("receiver", root, network)
+        link(sender, receiver)
+        val bytes = payload(4 * chunk, seed = 17)
+        val item = fileItem(sender, bytes)
+        val sha = item.blobId
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        receiver.failStateWrites = true
+        publishFrom(sender, item)
+
+        assertTrue(receiver.blobs.exists(sha))
+        assertTrue(receiver.blobs.verify(sha))
+        assertFalse(receiver.state.incoming(sha)?.verified == true)
+        assertFalse(sender.state.outgoing(receiver.id, sha)?.verified == true)
+        assertFalse(sender.state.outgoingItem(receiver.id, item.itemId)?.verified == true)
+        val falseVerifiedAck = network.frames
+            .filter { it.from == receiver.id && it.kind == RelayClipboard.KIND_ACK }
+            .any { frame ->
+                runCatching {
+                    json.decodeFromString(RelayClipAckFrame.serializer(), frame.payload).status ==
+                        RelayClipAckFrame.STATUS_VERIFIED
+                }.getOrDefault(false)
+            }
+        assertFalse(falseVerifiedAck, "VERIFIED must never be sent before durable persistence")
+        assertTrue(sender.state.outgoing(receiver.id, sha)?.confirmedRanges.orEmpty().isEmpty())
+
+        receiver.failStateWrites = false
+        val before = blobFrames(network, sender.id).size
+        kotlinx.coroutines.runBlocking { receiver.relay.pollOnce() }
+        val after = blobFrames(network, sender.id).size
+
+        assertEquals(before, after, "validated local blob must not be downloaded again")
+        assertReceiverValidated(receiver, sha, bytes)
+        assertSenderVerified(sender, receiver.id, item.itemId, sha)
+    }
+
+    @Test
+    fun persistenceFailureWhileReceivingWithholdsProgressAck() {
+        val root = createTempDirectory("transfer-persist-receiving")
+        val network = TestNetwork()
+        val sender = newDevice("sender", root, network)
+        val receiver = newDevice("receiver", root, network)
+        link(sender, receiver)
+        val bytes = payload(6 * chunk, seed = 19)
+        val item = fileItem(sender, bytes)
+        val sha = item.blobId
+
+        receiver.failStateWrites = true
+        publishFrom(sender, item)
+
+        assertFalse(receiver.state.incoming(sha)?.verified == true)
+        assertFalse(sender.state.outgoing(receiver.id, sha)?.verified == true)
+        assertTrue(
+            sender.state.outgoing(receiver.id, sha)?.confirmedRanges.orEmpty().isEmpty(),
+            "receiver progress that failed to persist must not be acknowledged"
+        )
+        // A fresh store sees nothing durable for the failed receiver writes.
+        val reopened = TransferStateStore(receiver.dir.resolve("transfer-state.json"))
+        assertNull(reopened.incoming(sha))
+        reopened.close()
+
+        receiver.failStateWrites = false
+        kotlinx.coroutines.runBlocking { receiver.relay.pollOnce() }
+        assertReceiverValidated(receiver, sha, bytes)
+        assertSenderVerified(sender, receiver.id, item.itemId, sha)
+    }
+
+    @Test
+    fun ackWrongDeviceFutureProtocolAndDuplicatesAreHandledStrictly() {
+        val root = createTempDirectory("transfer-ack-validation")
+        val network = TestNetwork()
+        val sender = newDevice("sender", root, network)
+        val receiver = newDevice("receiver", root, network)
+        link(sender, receiver)
+        val bytes = payload(4 * chunk, seed = 23)
+        val item = fileItem(sender, bytes)
+        val sha = item.blobId
+        val json = Json { encodeDefaults = true }
+
+        network.transform = { from, _, kind, _ ->
+            if (from == receiver.id && kind == RelayClipboard.KIND_ACK) Action.Drop else Action.Pass
+        }
+        publishFrom(sender, item)
+        assertReceiverValidated(receiver, sha, bytes)
+        assertFalse(sender.state.outgoing(receiver.id, sha)?.verified == true)
+
+        fun encode(ack: RelayClipAckFrame): String =
+            json.encodeToString(RelayClipAckFrame.serializer(), ack)
+
+        val valid = RelayClipAckFrame(
+            destinationDeviceId = receiver.id,
+            sourceDeviceId = sender.id,
+            itemId = item.itemId,
+            blobId = sha,
+            sha256 = sha,
+            size = bytes.size.toLong(),
+            transferId = sha,
+            protocol = TRANSFER_PROTOCOL_VERSION,
+            status = RelayClipAckFrame.STATUS_VERIFIED,
+            receivedRanges = listOf(ByteRange(0L, bytes.size.toLong())),
+            verifiedBlobs = listOf(sha),
+            verifiedItems = listOf(item.itemId)
+        )
+
+        // Wrong destination id in the ack body.
+        assertFalse(
+            network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_ACK, encode(valid.copy(destinationDeviceId = "intruder")))
+        )
+        // Wrong source id in the ack body.
+        assertFalse(
+            network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_ACK, encode(valid.copy(sourceDeviceId = "intruder")))
+        )
+        // Frame coming from a third device while claiming another recipient.
+        assertFalse(
+            network.sendNow("intruder", sender.id, RelayClipboard.KIND_ACK, encode(valid))
+        )
+        // Inconsistent transfer id.
+        assertFalse(
+            network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_ACK, encode(valid.copy(transferId = "other-transfer")))
+        )
+        // Future protocol version.
+        assertFalse(
+            network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_ACK, encode(valid.copy(protocol = TRANSFER_PROTOCOL_VERSION + 1)))
+        )
+        assertFalse(sender.state.outgoing(receiver.id, sha)?.verified == true)
+        assertFalse(sender.state.outgoingItem(receiver.id, item.itemId)?.verified == true)
+
+        // Legacy ACK (protocol 1, optional identity fields omitted) is accepted.
+        val legacy = RelayClipAckFrame(
+            itemId = item.itemId,
+            blobId = sha,
+            sha256 = sha,
+            size = bytes.size.toLong(),
+            protocol = 1,
+            status = RelayClipAckFrame.STATUS_VERIFIED,
+            verifiedBlobs = listOf(sha),
+            verifiedItems = listOf(item.itemId)
+        )
+        assertTrue(network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_ACK, encode(legacy)))
+        assertSenderVerified(sender, receiver.id, item.itemId, sha)
+
+        // Duplicate confirmations stay idempotent.
+        assertTrue(network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_ACK, encode(valid)))
+        assertTrue(network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_ACK, encode(valid)))
+        assertSenderVerified(sender, receiver.id, item.itemId, sha)
+    }
+
+    @Test
+    fun restartAfterWriteBeforeAckRecoversConfirmedStateWithoutResendingContent() {
+        val root = createTempDirectory("transfer-restart-before-ack")
+        val network = TestNetwork()
+        val sender = newDevice("sender", root, network)
+        val receiver = newDevice("receiver", root, network)
+        link(sender, receiver)
+        val bytes = payload(4 * chunk, seed = 29)
+        val item = fileItem(sender, bytes)
+        val sha = item.blobId
+
+        network.transform = { from, _, kind, _ ->
+            if (from == receiver.id && kind == RelayClipboard.KIND_ACK) Action.Drop else Action.Pass
+        }
+        publishFrom(sender, item)
+        assertReceiverValidated(receiver, sha, bytes)
+        assertFalse(sender.state.outgoing(receiver.id, sha)?.verified == true)
+
+        receiver.relay.stop()
+        receiver.state.close()
+        network.remove(receiver.id)
+
+        val restarted = newDevice("receiver", root, network)
+        restarted.db.addPairedDevice(sender.id)
+        assertTrue(restarted.state.incoming(sha)?.verified == true, "VERIFIED completion must survive restart")
+        assertTrue(restarted.blobs.isIntact(sha))
+        assertNotNull(restarted.clipboard.findItem(item.itemId))
+
+        network.transform = null
+        val before = blobFrames(network, sender.id).size
+        kotlinx.coroutines.runBlocking { restarted.relay.pollOnce() }
+        val after = blobFrames(network, sender.id).size
+
+        assertEquals(before, after, "receiver already validated content; sender must not resend")
+        assertReceiverValidated(restarted, sha, bytes)
+        assertSenderVerified(sender, receiver.id, item.itemId, sha)
+
+        // Sender VERIFIED state (blob + item) must also survive restart.
+        sender.relay.stop()
+        sender.state.close()
+        network.remove(sender.id)
+        val restartedSender = newDevice("sender", root, network)
+        restartedSender.db.addPairedDevice(restarted.id)
+        assertSenderVerified(restartedSender, restarted.id, item.itemId, sha)
+    }
+
+    @Test
+    fun protocolVersionCompatibilityAcceptsLegacyAndRejectsFutureFrames() {
+        val root = createTempDirectory("transfer-protocol-compat")
+        val network = TestNetwork()
+        val sender = newDevice("sender", root, network)
+        val receiver = newDevice("receiver", root, network)
+        link(sender, receiver)
+        val jsonCompact = Json { encodeDefaults = false }
+
+        val bytes = payload(1024, seed = 31)
+        val sha = receiver.blobs.sha256(bytes)
+        val legacyPayload = jsonCompact.encodeToString(
+            RelayClipBlobFrame.serializer(),
+            RelayClipBlobFrame(
+                blobId = sha,
+                offset = 0L,
+                total = bytes.size.toLong(),
+                data = Base64.getEncoder().encodeToString(bytes)
+            )
+        )
+        assertFalse(legacyPayload.contains("\"protocol\""))
+        assertTrue(network.sendNow(sender.id, receiver.id, RelayClipboard.KIND_BLOB, legacyPayload))
+        assertTrue(receiver.blobs.verify(sha))
+        assertTrue(receiver.state.incoming(sha)?.verified == true)
+
+        val futureBytes = payload(1024, seed = 37)
+        val futureSha = receiver.blobs.sha256(futureBytes)
+        val futurePayload = Json { encodeDefaults = true }.encodeToString(
+            RelayClipBlobFrame.serializer(),
+            RelayClipBlobFrame(
+                blobId = futureSha,
+                offset = 0L,
+                total = futureBytes.size.toLong(),
+                data = Base64.getEncoder().encodeToString(futureBytes),
+                transferId = futureSha,
+                chunkSize = chunk,
+                protocol = TRANSFER_PROTOCOL_VERSION + 1
+            )
+        )
+        assertFalse(network.sendNow(sender.id, receiver.id, RelayClipboard.KIND_BLOB, futurePayload))
+        assertFalse(receiver.blobs.exists(futureSha))
+
+        val legacyCatchUp = """{"sinceClipboard":0,"sinceNotifications":0,"missingBlobs":[]}"""
+        assertTrue(network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_CATCHUP, legacyCatchUp))
+        val futureCatchUp = """{"sinceClipboard":0,"sinceNotifications":0,"missingBlobs":[],"protocol":99}"""
+        assertFalse(network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_CATCHUP, futureCatchUp))
+
+        val legacyQuery = """{"requesterDeviceId":"receiver","blobIds":[]}"""
+        assertTrue(network.sendNow(sender.id, receiver.id, RelayClipboard.KIND_QUERY, legacyQuery))
+        val futureQuery = """{"requesterDeviceId":"sender","blobIds":[],"protocol":99}"""
+        assertFalse(network.sendNow(receiver.id, sender.id, RelayClipboard.KIND_QUERY, futureQuery))
+    }
+
+    @Test
+    fun abandonedTransfersExpireAndReleaseBlobProtection() {
+        val root = createTempDirectory("transfer-expiry-protection")
+        val blobs = BlobStore(root)
+        val bytes = payload(2048, seed = 41)
+        val sha = blobs.put(bytes, blobs.sha256(bytes)).getOrThrow()
+        val state = TransferStateStore(root.resolve("transfer-state.json"))
+        state.ensureOutgoing("peer-1", sha, bytes.size.toLong(), chunk)
+        blobs.addReferenceProvider { state.protectedBlobIds() }
+
+        assertTrue(sha in state.protectedBlobIds())
+        blobs.collect(orphanGraceMs = 0L, now = System.currentTimeMillis())
+        assertTrue(blobs.exists(sha), "pending outgoing blob must be protected from collection")
+
+        val expired = state.pruneTransfers(
+            now = System.currentTimeMillis() + TransferStateStore.DEFAULT_STALE_TRANSFER_MS + 1
+        )
+        assertEquals(1, expired)
+        assertTrue(state.protectedBlobIds().isEmpty())
+        blobs.collect(orphanGraceMs = 0L, now = System.currentTimeMillis())
+        assertFalse(blobs.exists(sha), "expired abandoned transfer must release its blob for GC")
+        state.close()
+    }
+
+    @Test
+    fun statePersistenceFailureRollsBackMemoryAndKeepsLastDurableState() {
+        val root = createTempDirectory("transfer-state-durability")
+        val path = root.resolve("transfer-state.json")
+        var fail = false
+        val now = 1_000L
+        val sha = BlobStore(root).sha256(payload(4096, seed = 43))
+        val sha2 = BlobStore(root).sha256(payload(2048, seed = 47))
+        val state = TransferStateStore(path, clock = { now }, failWrites = { fail })
+
+        state.ensureOutgoing("peer-1", sha, 4096L, 1024, now = now)
+        state.ensureOutgoingItem("peer-1", "item-1", listOf(sha), now = now)
+        state.ensureIncoming(sha, 4096L, 1024, now = now)
+        state.ensureIncoming(sha2, 2048L, 1024, now = now)
+
+        // markIncomingVerified alone must persist even when no chunk write
+        // happened in this process window.
+        assertTrue(state.markIncomingVerified(sha, now = now + 1))
+        val afterVerify = TransferStateStore(path, clock = { now })
+        assertTrue(afterVerify.incoming(sha)?.verified == true, "completion must be flushed")
+        afterVerify.close()
+
+        fail = true
+        assertNull(state.recordOutgoingConfirmed("peer-1", sha, listOf(ByteRange(0L, 1024L)), now = now + 2))
+        assertTrue(state.outgoing("peer-1", sha)!!.confirmedRanges.isEmpty())
+        assertFalse(state.markOutgoingVerified("peer-1", sha, now = now + 3))
+        assertFalse(state.outgoing("peer-1", sha)!!.verified)
+        assertFalse(state.markOutgoingItemVerified("peer-1", "item-1", listOf(sha), now = now + 4))
+        assertFalse(state.outgoingItem("peer-1", "item-1")!!.verified)
+        assertFalse(state.outgoing("peer-1", sha)!!.verified)
+        assertFalse(state.markIncomingVerified(sha2, now = now + 5))
+        assertFalse(state.incoming(sha2)!!.verified)
+
+        val onDisk = TransferStateStore(path, clock = { now })
+        assertTrue(onDisk.outgoing("peer-1", sha)!!.confirmedRanges.isEmpty())
+        assertFalse(onDisk.outgoing("peer-1", sha)!!.verified)
+        assertFalse(onDisk.outgoingItem("peer-1", "item-1")!!.verified)
+        assertFalse(onDisk.incoming(sha2)!!.verified)
+        assertTrue(onDisk.incoming(sha)!!.verified)
+        onDisk.close()
+
+        fail = false
+        assertNotNull(state.recordOutgoingConfirmed("peer-1", sha, listOf(ByteRange(0L, 1024L)), now = now + 6))
+        assertTrue(state.markIncomingVerified(sha2, now = now + 7))
+        assertTrue(state.markOutgoingVerified("peer-1", sha, now = now + 8))
+        assertTrue(state.markOutgoingItemVerified("peer-1", "item-1", listOf(sha), now = now + 9))
+        val finalState = TransferStateStore(path, clock = { now })
+        assertEquals(listOf(ByteRange(0L, 4096L)), finalState.outgoing("peer-1", sha)!!.confirmedRanges)
+        assertTrue(finalState.outgoing("peer-1", sha)!!.verified)
+        assertTrue(finalState.outgoingItem("peer-1", "item-1")!!.verified)
+        assertTrue(finalState.incoming(sha2)!!.verified)
+        finalState.close()
+        state.close()
     }
 }

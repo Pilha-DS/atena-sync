@@ -139,6 +139,10 @@ class ClipboardSync(
         if (clipboard.isPaused()) return
         val ownId = database.deviceId()
         transferState.pruneFailedItems(clock(), TransferStateStore.DEFAULT_FAILED_RETENTION_MS)
+        transferState.pruneTransfers(
+            staging = config.dataDir.resolve("relay-incoming"),
+            now = clock()
+        )
         // Recovery of failed items is separate from processing new items: a
         // suspended payload never stops the queue from advancing.
         runCatching { retryFailedItems(peers.all(), ownId) }
@@ -265,14 +269,22 @@ class ClipboardSync(
         val attempts = (blobFailures[itemId] ?: 0) + 1
         blobFailures[itemId] = attempts
         if (attempts < MAX_BLOB_ATTEMPTS) return false
-        blobFailures.remove(itemId)
-        transferState.recordFailedItem(
+        val recorded = transferState.recordFailedItem(
             peerDeviceId,
             item,
             attempts,
             "blob unavailable",
             clock()
         )
+        if (recorded == null) {
+            // The failure record is the durable permission to skip this item
+            // and advance the cursor. Without it, keep the cursor behind so
+            // a restart never loses the item.
+            log.warn("clipboard item {} could not be marked recoverable; keeping cursor", itemId)
+            blobFailures[itemId] = MAX_BLOB_ATTEMPTS
+            return false
+        }
+        blobFailures.remove(itemId)
         log.warn("clipboard item {} suspended after {} attempts; kept for recovery", itemId, attempts)
         return true
     }
@@ -281,7 +293,11 @@ class ClipboardSync(
     private suspend fun ensureLocalBlob(base: String, item: ClipboardItemDto): ClipboardItemDto? {
         if (item.skipped) return item
         for (blob in item.fileBlobs()) {
-            if (blob.blobId.isBlank() || blobs.exists(blob.blobId)) continue
+            if (blob.blobId.isBlank()) continue
+            // An existing file with the right name may be corrupt; only trust
+            // it when its SHA-256 still matches, otherwise download again and
+            // let putStream replace it atomically.
+            if (blobs.isIntact(blob.blobId)) continue
             val response = runCatching {
                 http.get("$base/v1/blobs/${blob.blobId}") {
                     token()
@@ -322,6 +338,7 @@ class ClipboardSync(
         if (item.skipped) return item
         for (blob in item.fileBlobs()) {
             if (blob.blobId.isBlank()) continue
+            if (!blobs.isIntact(blob.blobId)) return null
             val file = blobs.path(blob.blobId) ?: return null
             val response = runCatching {
                 http.post("$base/v1/blobs") {

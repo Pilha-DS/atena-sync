@@ -85,10 +85,9 @@ class RelayClipboard(
     init {
         blobs.addReferenceProvider { state.protectedBlobIds() }
         runCatching {
-            val complete = state.recoverIncoming(staging) { sha ->
-                blobs.exists(sha) && blobs.verify(sha)
-            }
+            val complete = state.recoverIncoming(staging) { sha -> blobs.isIntact(sha) }
             for (transfer in complete) {
+                if (state.incoming(transfer.sha256)?.verified == true) continue
                 validateAndAckIncoming(
                     fromDeviceId = "",
                     sha = transfer.sha256,
@@ -119,6 +118,8 @@ class RelayClipboard(
 
     /** One reconciliation cycle; exposed for deterministic tests. */
     internal suspend fun pollOnce() {
+        runCatching { state.pruneTransfers(staging = staging) }
+            .onFailure { log.debug("relay state retention failed: {}", it.message) }
         runCatching { catchUpAll() }
             .onFailure { log.debug("relay catch-up failed: {}", it.message) }
         retryPending()
@@ -245,15 +246,22 @@ class RelayClipboard(
                 log.warn("relay: invalid blob id {} for {}", sha, item.itemId)
                 return false
             }
+            val existing = state.outgoing(toDeviceId, sha)
+            if (existing?.verified == true) continue
             val path = blobs.path(sha) ?: run {
                 log.debug("relay: payload {} of {} is gone", sha, item.itemId)
+                if (existing != null) state.markOutgoingFailed(toDeviceId, sha, "source blob missing")
                 return false
             }
             val total = Files.size(path)
             if (total <= 0L) continue
             if (total > config.clipboardMaxBytes) continue
-            val existing = state.outgoing(toDeviceId, sha)
-            if (existing?.verified == true) continue
+            if (!blobs.isIntact(sha)) {
+                log.warn("relay: source payload {} of {} is corrupt", sha, item.itemId)
+                val record = existing ?: state.ensureOutgoing(toDeviceId, sha, total, CHUNK_BYTES)
+                state.markOutgoingFailed(toDeviceId, sha, "source blob corrupt")
+                return false
+            }
             val record = state.ensureOutgoing(toDeviceId, sha, total, CHUNK_BYTES)
             if (record.verified) continue
             val explicit = requestedMissing[sha]
@@ -358,6 +366,7 @@ class RelayClipboard(
         KIND_NOTIFICATION -> onNotification(frame)
         KIND_CATCHUP -> {
             val request = decode(RelayCatchUpFrame.serializer(), frame.payload) ?: return false
+            if (request.protocol !in 1..TRANSFER_PROTOCOL_VERSION) return false
             if (answering.compareAndSet(false, true)) {
                 scope.launch {
                     try {
@@ -374,6 +383,7 @@ class RelayClipboard(
         KIND_ACK -> onAck(frame)
         KIND_QUERY -> {
             val request = decode(RelayClipQueryFrame.serializer(), frame.payload) ?: return false
+            if (request.protocol !in 1..TRANSFER_PROTOCOL_VERSION) return false
             val to = frame.fromDeviceId.ifBlank { request.requesterDeviceId }
             if (to.isBlank() || to == database.deviceId()) return false
             scope.launch {
@@ -388,52 +398,67 @@ class RelayClipboard(
 
     private fun onChunk(frame: RelayFrameDto): Boolean {
         val body = decode(RelayClipBlobFrame.serializer(), frame.payload) ?: return false
+        if (body.protocol !in 1..TRANSFER_PROTOCOL_VERSION) return false
         val sha = body.blobId
         if (!SHA256.matches(sha)) return false
         if (body.total <= 0L || body.total > config.clipboardMaxBytes) return false
+        if (body.chunkSize < 0 || body.chunkSize > CHUNK_BYTES) return false
         val bytes = runCatching { Base64.getDecoder().decode(body.data) }.getOrNull() ?: return false
         if (bytes.isEmpty() || bytes.size > CHUNK_BYTES) return false
-        if (body.offset < 0L || body.offset + bytes.size > body.total) return false
-        val from = frame.fromDeviceId
         val chunkSize = if (body.chunkSize > 0) body.chunkSize else CHUNK_BYTES
-        val transferId = body.transferId.ifBlank { sha }
+        if (bytes.size > chunkSize) return false
+        if (body.offset < 0L || body.offset > body.total - bytes.size) return false
+        val from = frame.fromDeviceId
 
         val existing = state.incoming(sha)
         if (existing != null && existing.total != body.total) return false
         if (existing?.verified == true) {
-            if (blobs.exists(sha) && blobs.verify(sha)) {
+            if (blobs.isIntact(sha)) {
                 // Duplicate after a lost confirmation: re-ack without re-staging.
-                sendBlobAck(from, sha, transferId, body.total, existing.receivedRanges, verified = true)
+                val existingTransferId = existing.transferId.ifBlank { body.transferId }.ifBlank { sha }
+                sendBlobAck(from, sha, existingTransferId, body.total, existing.receivedRanges, verified = true)
                 return true
             }
             // Verified metadata but the blob vanished from disk: rebuild trust.
-            state.resetIncoming(sha, "verified blob missing on disk")
+            state.resetIncoming(sha, "verified blob missing or corrupt on disk")
         }
 
+        val transferId = body.transferId.ifBlank { sha }
         val incoming = state.ensureIncoming(sha, body.total, chunkSize, transferId)
+        if (incoming.total != body.total) return false
+        val effectiveTransferId = incoming.transferId.ifBlank { transferId }
         val temp = staging.resolve(incoming.tempName.ifBlank { "$sha.part" })
-        val written = runCatching {
-            Files.createDirectories(staging)
-            RandomAccessFile(temp.toFile(), "rw").use { raf ->
-                raf.seek(body.offset)
-                raf.write(bytes)
-            }
+        val start = body.offset
+        val end = start + bytes.size
+        // A duplicate chunk for an interval already present must not overwrite
+        // the valid staged bytes with a corrupted replay.
+        val alreadyCovered = incoming.receivedRanges.any { it.start <= start && it.endExclusive >= end }
+        val written = if (alreadyCovered && Files.isRegularFile(temp)) {
             true
-        }.onFailure { log.debug("relay: staging {} failed: {}", sha, it.message) }
-            .getOrDefault(false)
+        } else {
+            runCatching {
+                Files.createDirectories(staging)
+                RandomAccessFile(temp.toFile(), "rw").use { raf ->
+                    raf.seek(start)
+                    raf.write(bytes)
+                }
+                true
+            }.onFailure { log.debug("relay: staging {} failed: {}", sha, it.message) }
+                .getOrDefault(false)
+        }
         if (!written) return false
 
         val updated = state.recordIncomingChunk(
             sha256 = sha,
             total = body.total,
             chunkSize = chunkSize,
-            start = body.offset,
-            endExclusive = body.offset + bytes.size
+            start = start,
+            endExclusive = end
         ) ?: return false
 
         if (state.isIncomingComplete(sha)) {
             ackBatches.remove(sha)
-            return validateAndAckIncoming(from, sha, transferId, body.total)
+            return validateAndAckIncoming(from, sha, effectiveTransferId, body.total)
         }
 
         val batch = ackBatches.computeIfAbsent(sha) { AckBatch() }
@@ -444,7 +469,7 @@ class RelayClipboard(
                 batch.bytes = 0L
                 batch.chunks = 0
                 sendBlobAck(
-                    from, sha, transferId, body.total,
+                    from, sha, effectiveTransferId, body.total,
                     state.incomingRanges(sha), verified = false
                 )
             } else {
@@ -466,6 +491,35 @@ class RelayClipboard(
     ): Boolean {
         val incoming = state.incoming(sha) ?: return false
         val temp = staging.resolve(incoming.tempName.ifBlank { "$sha.part" })
+        val effectiveTransferId = incoming.transferId.ifBlank { transferId }.ifBlank { sha }
+        val effectiveTotal = incoming.total.takeIf { it > 0L } ?: total
+
+        // The blob store may already hold hash-validated bytes from a previous
+        // attempt whose completion record failed to persist. Persist first,
+        // then acknowledge; never claim VERIFIED before the write succeeds.
+        if (isPayloadIntact(sha)) {
+            val recorded = state.noteIncomingValidated(
+                sha,
+                effectiveTotal,
+                incoming.chunkSize.takeIf { it > 0 } ?: CHUNK_BYTES
+            )
+            if (!recorded) {
+                log.warn("relay: validated {} but could not persist completion record", sha)
+                return false
+            }
+            runCatching { Files.deleteIfExists(temp) }
+            ackBatches.remove(sha)
+            log.debug("relay: payload {} verified and stored", sha)
+            if (fromDeviceId.isNotBlank()) {
+                sendBlobAck(
+                    fromDeviceId, sha, effectiveTransferId, effectiveTotal,
+                    listOf(ByteRange(0L, effectiveTotal)), verified = true
+                )
+            }
+            retryPending()
+            return true
+        }
+
         val stored = runCatching {
             if (!Files.isRegularFile(temp)) error("staging file missing")
             blobs.putStream(Files.newInputStream(temp), sha).getOrThrow()
@@ -477,30 +531,28 @@ class RelayClipboard(
             log.warn("relay: payload {} failed verification, requesting again", sha)
             if (fromDeviceId.isNotBlank()) {
                 sendBlobAck(
-                    fromDeviceId, sha, transferId, total, emptyList(), verified = false,
+                    fromDeviceId, sha, effectiveTransferId, effectiveTotal, emptyList(), verified = false,
                     status = RelayClipAckFrame.STATUS_FAILED,
                     error = stored.exceptionOrNull()?.message ?: "integrity check failed"
                 )
             }
             return false
         }
-        runCatching { Files.deleteIfExists(temp) }
         val recorded = state.markIncomingVerified(sha)
         if (!recorded) {
+            // Keep the validated blob and staging file for retry; no ack is
+            // sent because VERIFIED is not durable yet.
             log.warn("relay: validated {} but could not persist completion record", sha)
-            if (fromDeviceId.isNotBlank()) {
-                sendBlobAck(
-                    fromDeviceId, sha, transferId, total,
-                    state.incomingRanges(sha), verified = false,
-                    error = "could not persist completion record"
-                )
-            }
             return false
         }
+        runCatching { Files.deleteIfExists(temp) }
         ackBatches.remove(sha)
         log.debug("relay: payload {} verified and stored", sha)
         if (fromDeviceId.isNotBlank()) {
-            sendBlobAck(fromDeviceId, sha, transferId, total, listOf(ByteRange(0L, total)), verified = true)
+            sendBlobAck(
+                fromDeviceId, sha, effectiveTransferId, effectiveTotal,
+                listOf(ByteRange(0L, effectiveTotal)), verified = true
+            )
         }
         // The payload may be the one an item frame is waiting for.
         retryPending()
@@ -537,7 +589,12 @@ class RelayClipboard(
 
     private fun sendItemAck(toDeviceId: String, item: ClipboardItemDto, payloadIds: List<String>) {
         if (toDeviceId.isBlank() || toDeviceId == database.deviceId()) return
-        val verifiedPayloads = payloadIds.filter { it.isNotBlank() && blobs.exists(it) }
+        val ids = payloadIds.filter { it.isNotBlank() }.distinct()
+        // Item confirmation is only truthful when every payload is physically
+        // present, matches its SHA-256 on disk AND its VERIFIED completion
+        // record was durably persisted. If persistence fails we withhold the
+        // ACK so the sender never observes a false confirmation.
+        if (!ids.all { isLocallyValidated(it) }) return
         val ack = RelayClipAckFrame(
             destinationDeviceId = database.deviceId(),
             sourceDeviceId = toDeviceId,
@@ -545,7 +602,7 @@ class RelayClipboard(
             status = RelayClipAckFrame.STATUS_VERIFIED,
             protocol = TRANSFER_PROTOCOL_VERSION,
             verifiedItems = listOf(item.itemId),
-            verifiedBlobs = verifiedPayloads,
+            verifiedBlobs = ids,
             at = System.currentTimeMillis()
         )
         sendAck(toDeviceId, ack)
@@ -562,63 +619,113 @@ class RelayClipboard(
     private fun onAck(frame: RelayFrameDto): Boolean {
         val ack = decode(RelayClipAckFrame.serializer(), frame.payload) ?: return false
         val own = database.deviceId()
+        if (ack.protocol !in 1..TRANSFER_PROTOCOL_VERSION) return false
+        if (frame.fromDeviceId.isBlank()) return false
+        if (ack.protocol >= TRANSFER_PROTOCOL_VERSION) {
+            if (ack.destinationDeviceId.isBlank() || ack.destinationDeviceId != frame.fromDeviceId) return false
+            if (ack.sourceDeviceId != own) return false
+        } else {
+            if (ack.destinationDeviceId.isNotBlank() && ack.destinationDeviceId != frame.fromDeviceId) return false
+            if (ack.sourceDeviceId.isNotBlank() && ack.sourceDeviceId != own) return false
+        }
         val target = ack.destinationDeviceId.ifBlank { frame.fromDeviceId }
         if (target.isBlank() || target == own) return false
-        if (ack.destinationDeviceId.isNotBlank() &&
-            frame.fromDeviceId.isNotBlank() &&
-            ack.destinationDeviceId != frame.fromDeviceId
-        ) return false
+        val ackSha = ack.sha256.takeIf { it.isNotBlank() }
+        val ackBlob = ack.blobId.takeIf { it.isNotBlank() }
+        if (ackSha != null && !SHA256.matches(ackSha)) return false
+        if (ackBlob != null && !SHA256.matches(ackBlob)) return false
+        if (ackSha != null && ackBlob != null && ackSha != ackBlob) return false
+        if (ack.verifiedBlobs.any { !SHA256.matches(it) }) return false
+        if (ack.size < 0L) return false
+        val primarySha = ackSha ?: ackBlob
         return when (ack.status.uppercase()) {
             RelayClipAckFrame.STATUS_VERIFIED -> {
-                var allPersisted = true
                 val blobIds = linkedSetOf<String>()
-                ack.verifiedBlobs.filter { SHA256.matches(it) }.forEach { blobIds += it }
-                if (SHA256.matches(ack.sha256)) blobIds += ack.sha256
-                if (SHA256.matches(ack.blobId)) blobIds += ack.blobId
+                ack.verifiedBlobs.forEach { blobIds += it }
+                primarySha?.let { blobIds += it }
+                val itemIds = linkedSetOf<String>()
+                ack.verifiedItems.filter { it.isNotBlank() }.forEach { itemIds += it }
+                if (ack.itemId.isNotBlank()) itemIds += ack.itemId
+                if (blobIds.isEmpty() && itemIds.isEmpty()) return false
+                var allPersisted = true
+                var matched = false
+                val acceptedBlobs = linkedSetOf<String>()
                 for (sha in blobIds) {
                     val outgoing = state.outgoing(target, sha) ?: continue
+                    matched = true
                     if (ack.size > 0L && outgoing.total > 0L && ack.size != outgoing.total) {
                         log.warn("relay: ack size mismatch for {} to {}", sha, target)
                         allPersisted = false
                         continue
                     }
-                    if (!state.markOutgoingVerified(target, sha)) allPersisted = false
-                }
-                val itemIds = linkedSetOf<String>()
-                itemIds += ack.verifiedItems
-                if (ack.itemId.isNotBlank()) itemIds += ack.itemId
-                for (itemId in itemIds) {
-                    if (itemId.isBlank()) continue
-                    if (!state.markOutgoingItemVerified(target, itemId, blobIds.toList())) {
+                    if (ack.transferId.isNotBlank() && outgoing.transferId.isNotBlank() &&
+                        ack.transferId != outgoing.transferId
+                    ) {
+                        log.warn("relay: ack transfer mismatch for {} to {}", sha, target)
+                        allPersisted = false
+                        continue
+                    }
+                    if (state.markOutgoingVerified(target, sha)) {
+                        acceptedBlobs += sha
+                    } else {
                         allPersisted = false
                     }
                 }
-                if (blobIds.isEmpty() && itemIds.none { it.isNotBlank() }) return false
+                for (itemId in itemIds) {
+                    val delivery = state.outgoingItem(target, itemId)
+                    if (delivery == null) {
+                        log.warn("relay: ignoring ack for unknown item {} to {}", itemId, target)
+                        allPersisted = false
+                        continue
+                    }
+                    matched = true
+                    val required = delivery.blobIds.filter { SHA256.matches(it) }
+                    val unconfirmed = required.filter { sha ->
+                        sha !in acceptedBlobs && state.outgoing(target, sha)?.verified != true
+                    }
+                    if (unconfirmed.isNotEmpty()) {
+                        log.warn("relay: item ack {} lacks verified payloads {}", itemId, unconfirmed)
+                        allPersisted = false
+                        continue
+                    }
+                    if (!state.markOutgoingItemVerified(target, itemId, required)) {
+                        allPersisted = false
+                    }
+                }
+                if (!matched) return false
                 allPersisted
             }
             RelayClipAckFrame.STATUS_RECEIVED -> {
-                val sha = ack.sha256.ifBlank { ack.blobId }
-                if (!SHA256.matches(sha)) return false
-                if (ack.size > 0L) {
-                    val outgoing = state.outgoing(target, sha)
-                    if (outgoing != null && outgoing.total > 0L && ack.size != outgoing.total) return false
-                }
-                val outgoing = state.outgoing(target, sha) ?: return true
+                val sha = primarySha ?: return false
+                val outgoing = state.outgoing(target, sha) ?: return false
+                if (ack.size > 0L && outgoing.total > 0L && ack.size != outgoing.total) return false
+                if (ack.transferId.isNotBlank() && outgoing.transferId.isNotBlank() &&
+                    ack.transferId != outgoing.transferId
+                ) return false
                 if (outgoing.verified) return true
+                if (outgoing.total <= 0L) return false
+                if (ack.receivedRanges.any {
+                        it.start < 0L || it.endExclusive <= it.start || it.endExclusive > outgoing.total
+                    }
+                ) return false
                 state.recordOutgoingConfirmed(target, sha, ack.receivedRanges) != null
             }
             RelayClipAckFrame.STATUS_FAILED -> {
-                val sha = ack.sha256.ifBlank { ack.blobId }
-                if (SHA256.matches(sha)) {
-                    state.markOutgoingFailed(target, sha, ack.error ?: "recipient rejected content")
+                var matched = false
+                if (primarySha != null) {
+                    if (state.outgoing(target, primarySha) != null) {
+                        state.markOutgoingFailed(target, primarySha, ack.error ?: "recipient rejected content")
+                        matched = true
+                    }
                 }
-                if (ack.itemId.isNotBlank()) {
+                if (ack.itemId.isNotBlank() && state.outgoingItem(target, ack.itemId) != null) {
                     state.recordOutgoingItemProgress(
                         target, ack.itemId, TransferDeliveryState.WAITING,
                         ack.error ?: "recipient rejected item"
                     )
+                    matched = true
                 }
-                true
+                matched
             }
             else -> false
         }
@@ -638,9 +745,9 @@ class RelayClipboard(
         for (itemId in request.itemIds.filter { it.isNotBlank() }.distinct().take(MAX_QUERY_IDS)) {
             val item = clipboard.findItem(itemId) ?: continue
             val payloads = payloadIds(item)
-            if (payloads.all { blobs.exists(it) }) {
+            if (payloads.all { isPayloadIntact(it) }) {
                 verifiedItems += itemId
-                payloads.filter { it.isNotBlank() && blobs.exists(it) }.forEach { verifiedBlobs += it }
+                payloads.forEach { verifiedBlobs += it }
             }
         }
         if (verifiedBlobs.isEmpty() && verifiedItems.isEmpty()) return
@@ -658,7 +765,13 @@ class RelayClipboard(
 
     /** A recipient query/confirmation must prove the content hash on disk. */
     private fun isLocallyValidated(sha: String): Boolean {
-        if (!blobs.exists(sha) || !blobs.verify(sha)) return false
+        if (!isPayloadIntact(sha)) {
+            val existing = state.incoming(sha)
+            if (existing?.verified == true) {
+                state.resetIncoming(sha, "local blob missing or corrupt on disk")
+            }
+            return false
+        }
         val existing = state.incoming(sha)
         return if (existing != null) {
             existing.verified || state.markIncomingVerified(sha)
@@ -767,7 +880,9 @@ class RelayClipboard(
                 outgoing = state.ensureOutgoing(to, sha, Files.size(path), CHUNK_BYTES)
             }
             if (outgoing.verified) continue
-            state.markOutgoingVerified(to, sha)
+            if (!state.markOutgoingVerified(to, sha)) {
+                log.warn("relay: could not persist verified blob {} to {}", sha, to)
+            }
         }
         for (itemId in request.verifiedItems.filter { it.isNotBlank() }.take(MAX_CONFIRM_PER_ROUND)) {
             val delivery = state.outgoingItem(to, itemId)
@@ -775,11 +890,15 @@ class RelayClipboard(
                 val localItem = clipboard.findItem(itemId) ?: continue
                 val ids = payloadIds(localItem)
                 state.ensureOutgoingItem(to, itemId, ids)
-                state.markOutgoingItemVerified(to, itemId, ids)
+                if (!state.markOutgoingItemVerified(to, itemId, ids)) {
+                    log.warn("relay: could not persist verified item {} to {}", itemId, to)
+                }
                 continue
             }
             if (delivery.verified) continue
-            state.markOutgoingItemVerified(to, itemId, delivery.blobIds)
+            if (!state.markOutgoingItemVerified(to, itemId, delivery.blobIds)) {
+                log.warn("relay: could not persist verified item {} to {}", itemId, to)
+            }
         }
 
         val missingBySha = request.missingTransfers
@@ -792,26 +911,48 @@ class RelayClipboard(
         val sentThisRound = linkedSetOf<String>()
         for (sha in requestedShas.take(MAX_MISSING_PER_ROUND)) {
             val outgoing = state.outgoing(to, sha)
-            if (outgoing?.verified == true) continue
             val info = missingBySha[sha]
+            // Legacy missingBlobs does not reopen a confirmed transfer; an
+            // explicit interval report does (the receiver lost its local bytes).
+            if (outgoing?.verified == true && info == null) continue
             val path = blobs.path(sha) ?: run {
                 log.debug("relay: requested payload {} is gone locally", sha)
                 if (outgoing != null) state.markOutgoingFailed(to, sha, "source blob missing")
                 continue
             }
             val actualTotal = Files.size(path)
-            val total = info?.total?.takeIf { it == actualTotal } ?: actualTotal
-            if (total <= 0L || total > config.clipboardMaxBytes) continue
-            val record = outgoing ?: state.ensureOutgoing(to, sha, total, CHUNK_BYTES)
-            if (record.verified) continue
+            if (actualTotal <= 0L || actualTotal > config.clipboardMaxBytes) continue
+            if (!blobs.isIntact(sha)) {
+                log.warn("relay: requested payload {} is corrupt locally", sha)
+                if (outgoing != null) state.markOutgoingFailed(to, sha, "source blob corrupt")
+                continue
+            }
+            if (info != null && info.total != actualTotal) {
+                log.warn("relay: inconsistent missing-transfer size for {}", sha)
+                continue
+            }
+            val total = actualTotal
+            var record = outgoing ?: state.ensureOutgoing(to, sha, total, CHUNK_BYTES)
+            if (record.verified && info == null) continue
             val ranges: List<ByteRange>
-            if (info != null && info.total == actualTotal) {
+            if (info != null) {
                 val missing = ByteRanges.normalize(info.missingRanges, total)
                 val received = ByteRanges.missing(missing, total)
-                state.setOutgoingConfirmedRanges(to, sha, received)
+                val updated = if (record.verified) {
+                    state.reopenOutgoing(to, sha, received)
+                } else {
+                    state.setOutgoingConfirmedRanges(to, sha, received)
+                }
+                if (updated == null) {
+                    log.warn("relay: could not persist receiver progress for {} to {}", sha, to)
+                    if (record.verified) continue
+                } else {
+                    record = updated
+                }
                 if (missing.isEmpty()) continue
                 ranges = missing
             } else {
+                if (record.verified) continue
                 // Legacy receiver (or divergence): it did not report trusted
                 // intervals, so the whole content is requested again.
                 state.resetOutgoingConfirmed(to, sha)
@@ -858,10 +999,38 @@ class RelayClipboard(
         val targets = targets()
         if (targets.isEmpty()) return
         val own = database.deviceId()
+        val pendingNow = state.pendingItems()
+        val historyItems = clipboard.listSince(0L, config.clipboardHistory).items
+            .filter { it.originDeviceId != own }
+        val referencedPayloads = buildSet {
+            pendingNow.forEach { payloadIds(it.item).forEach { id -> add(id) } }
+            historyItems.forEach { payloadIds(it).forEach { id -> add(id) } }
+        }
+
+        // Revalidate previously verified incoming records. A file removed or
+        // modified after validation is no longer advertised as verified and is
+        // requested again when a local item still needs it; otherwise the
+        // stale completion record is forgotten.
+        for (transfer in state.allIncoming()) {
+            if (!transfer.verified) continue
+            if (isPayloadIntact(transfer.sha256)) continue
+            val temp = staging.resolve(transfer.tempName.ifBlank { "${transfer.sha256}.part" })
+            if (transfer.sha256 in referencedPayloads) {
+                state.resetIncoming(transfer.sha256, "validated blob missing or corrupt on disk")
+            } else if (state.forgetIncoming(transfer.sha256)) {
+                runCatching { Files.deleteIfExists(temp) }
+            }
+        }
+
         val missing = linkedSetOf<String>()
         for (pending in state.pendingItems()) {
             for (blobId in payloadIds(pending.item)) {
-                if (blobId.isNotBlank() && !blobs.exists(blobId)) missing += blobId
+                if (blobId.isNotBlank() && !isPayloadIntact(blobId)) missing += blobId
+            }
+        }
+        for (item in historyItems) {
+            for (blobId in payloadIds(item)) {
+                if (blobId.isNotBlank() && !isPayloadIntact(blobId)) missing += blobId
             }
         }
         for (transfer in state.allIncoming()) {
@@ -875,29 +1044,45 @@ class RelayClipboard(
             // If the content arrived complete through the direct lane while
             // the relay had a partial staging file, trust the validated blob
             // and stop requesting relay intervals for it.
-            if (blobs.exists(transfer.sha256) && blobs.verify(transfer.sha256)) {
-                state.markIncomingVerified(transfer.sha256)
-                val temp = staging.resolve(transfer.tempName.ifBlank { "${transfer.sha256}.part" })
-                runCatching { Files.deleteIfExists(temp) }
+            if (isPayloadIntact(transfer.sha256)) {
+                if (state.noteIncomingValidated(
+                        transfer.sha256,
+                        blobs.size(transfer.sha256),
+                        transfer.chunkSize.takeIf { it > 0 } ?: CHUNK_BYTES
+                    )
+                ) {
+                    val temp = staging.resolve(transfer.tempName.ifBlank { "${transfer.sha256}.part" })
+                    runCatching { Files.deleteIfExists(temp) }
+                }
                 continue
             }
-            val missingRanges = ByteRanges.missing(transfer.receivedRanges, transfer.total)
+            var current = transfer
+            if (ByteRanges.missing(current.receivedRanges, current.total).isEmpty()) {
+                validateAndAckIncoming(
+                    fromDeviceId = "",
+                    sha = current.sha256,
+                    transferId = current.transferId.ifBlank { current.sha256 },
+                    total = current.total
+                )
+                current = state.incoming(current.sha256) ?: current
+            }
+            val missingRanges = ByteRanges.missing(current.receivedRanges, current.total)
             if (missingRanges.isEmpty()) continue
-            missing += transfer.sha256
+            missing += current.sha256
             if (missingTransfers.size < MAX_MISSING_PER_ROUND) {
                 missingTransfers += RelayMissingTransfer(
-                    transferId = transfer.transferId.ifBlank { transfer.sha256 },
-                    sha256 = transfer.sha256,
-                    total = transfer.total,
-                    chunkSize = transfer.chunkSize,
+                    transferId = current.transferId.ifBlank { current.sha256 },
+                    sha256 = current.sha256,
+                    total = current.total,
+                    chunkSize = current.chunkSize,
                     missingRanges = missingRanges
                 )
             }
         }
-        val haveItems = clipboard.listSince(0L, config.clipboardHistory).items
-            .filter { it.originDeviceId != own }
+        val haveItems = historyItems.map { it.itemId }.filter { it.isNotBlank() }
+        val verifiedItems = historyItems
+            .filter { it.itemId.isNotBlank() && payloadIds(it).all { id -> isPayloadIntact(id) } }
             .map { it.itemId }
-            .filter { it.isNotBlank() }
         val haveNotes = notifications.listSince(0L, config.notificationsHistory).items
             .filter { it.originDeviceId != own }
             .map { it.itemId }
@@ -912,7 +1097,7 @@ class RelayClipboard(
                 haveNotificationIds = haveNotes,
                 protocol = TRANSFER_PROTOCOL_VERSION,
                 verifiedBlobs = verifiedBlobs,
-                verifiedItems = haveItems,
+                verifiedItems = verifiedItems,
                 missingTransfers = missingTransfers
             )
             val payload = encode(RelayCatchUpFrame.serializer(), request) ?: continue
@@ -939,6 +1124,7 @@ class RelayClipboard(
                 requesterDeviceId = own,
                 transferIds = transfers.map { it.transferId.ifBlank { it.sha256 } }.filter { SHA256.matches(it) }
                     .distinct().take(MAX_QUERY_IDS),
+                protocol = TRANSFER_PROTOCOL_VERSION,
                 blobIds = transfers.map { it.sha256 }.filter { SHA256.matches(it) }
                     .distinct().take(MAX_QUERY_IDS),
                 itemIds = items.map { it.itemId }.filter { it.isNotBlank() }
@@ -952,11 +1138,11 @@ class RelayClipboard(
 
     private fun locallyVerifiedBlobIds(): Set<String> {
         val result = linkedSetOf<String>()
-        result += state.verifiedIncomingBlobs()
-        result += state.verifiedBlobsFor(database.deviceId())
+        state.verifiedIncomingBlobs().filterTo(result) { isPayloadIntact(it) }
+        state.verifiedBlobsFor(database.deviceId()).filterTo(result) { isPayloadIntact(it) }
         for (item in clipboard.listSince(0L, config.clipboardHistory).items) {
             for (blobId in payloadIds(item)) {
-                if (blobId.isNotBlank() && SHA256.matches(blobId) && blobs.exists(blobId)) result += blobId
+                if (SHA256.matches(blobId) && isPayloadIntact(blobId)) result += blobId
             }
         }
         return result
@@ -967,10 +1153,14 @@ class RelayClipboard(
         item.fileBlobs().forEach { if (it.blobId.isNotBlank()) add(it.blobId) }
     }.distinct()
 
+    /** Existence on disk is not integrity: always confirm the hash/id match. */
+    private fun isPayloadIntact(id: String): Boolean =
+        id.isNotBlank() && SHA256.matches(id) && blobs.isIntact(id)
+
     private fun payloadsReady(item: ClipboardItemDto): Boolean =
         item.skipped ||
-            ((item.textRef.isBlank() || blobs.exists(item.textRef)) &&
-                item.fileBlobs().all { blobs.exists(it.blobId) })
+            ((item.textRef.isBlank() || isPayloadIntact(item.textRef)) &&
+                item.fileBlobs().all { isPayloadIntact(it.blobId) })
 
     /** Brings back the text that travelled as a blob, before the item is used. */
     private fun resolveText(item: ClipboardItemDto): ClipboardItemDto {

@@ -19,9 +19,12 @@ package com.openappslabs.sync
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 
 /** Protocol version carried by the transfer frames. Older peers ignore the field. */
 const val TRANSFER_PROTOCOL_VERSION = 2
@@ -202,7 +205,9 @@ class TransferStateStore(
     private val file: Path,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val persistBatch: Int = 8,
-    private val persistIntervalMs: Long = 500L
+    private val persistIntervalMs: Long = 500L,
+    /** Test seam: when this returns true every durable write fails. */
+    private val failWrites: () -> Boolean = { false }
 ) {
     private val log = LoggerFactory.getLogger(TransferStateStore::class.java)
     private val lock = Any()
@@ -334,9 +339,18 @@ class TransferStateStore(
             lastError = null,
             updatedAt = now
         )
+        val wasDirty = dirty
+        val prevBatch = batchedMutations
+        val prevLast = lastPersistAt
         outgoing[key] = updated
         markDirty()
-        maybePersistLocked()
+        if (!persistLocked(force = true)) {
+            outgoing[key] = current
+            dirty = wasDirty
+            batchedMutations = prevBatch
+            lastPersistAt = prevLast
+            return@synchronized null
+        }
         updated
     }
 
@@ -376,7 +390,7 @@ class TransferStateStore(
     ): Boolean = synchronized(lock) {
         val key = outgoingKey(targetDeviceId, sha256)
         val current = outgoing[key]
-        val previous = LinkedHashMap(outgoing)
+        if (current?.verified == true) return@synchronized true
         val base = current ?: OutgoingTransfer(
             transferId = sha256,
             sha256 = sha256,
@@ -392,6 +406,9 @@ class TransferStateStore(
             else -> base.confirmedRanges.maxOfOrNull { it.endExclusive } ?: 0L
         }
         val full = if (effectiveTotal > 0L) listOf(ByteRange(0L, effectiveTotal)) else base.confirmedRanges
+        val wasDirty = dirty
+        val prevBatch = batchedMutations
+        val prevLast = lastPersistAt
         outgoing[key] = base.copy(
             state = TransferDeliveryState.VERIFIED,
             confirmedRanges = ByteRanges.normalize(base.confirmedRanges + full, effectiveTotal.takeIf { it > 0L } ?: Long.MAX_VALUE),
@@ -399,11 +416,13 @@ class TransferStateStore(
             updatedAt = now,
             lastError = null
         )
+        markDirty()
         val persisted = persistLocked(force = true)
         if (!persisted) {
-            outgoing.clear()
-            outgoing.putAll(previous)
-            dirty = false
+            if (current == null) outgoing.remove(key) else outgoing[key] = current
+            dirty = wasDirty
+            batchedMutations = prevBatch
+            lastPersistAt = prevLast
             return@synchronized false
         }
         true
@@ -427,9 +446,54 @@ class TransferStateStore(
             updatedAt = now,
             lastError = null
         )
+        val wasDirty = dirty
+        val prevBatch = batchedMutations
+        val prevLast = lastPersistAt
         outgoing[key] = updated
         markDirty()
-        persistLocked(force = true)
+        if (!persistLocked(force = true)) {
+            outgoing[key] = current
+            dirty = wasDirty
+            batchedMutations = prevBatch
+            lastPersistAt = prevLast
+            return@synchronized null
+        }
+        updated
+    }
+
+    /**
+     * The recipient explicitly reported missing intervals for content this
+     * sender had marked VERIFIED (for example its local file was removed or
+     * corrupted). Reopen the transfer from the intervals it actually holds.
+     */
+    fun reopenOutgoing(
+        targetDeviceId: String,
+        sha256: String,
+        receivedRanges: List<ByteRange>,
+        now: Long = clock()
+    ): OutgoingTransfer? = synchronized(lock) {
+        val key = outgoingKey(targetDeviceId, sha256)
+        val current = outgoing[key] ?: return@synchronized null
+        val total = current.total.takeIf { it > 0L } ?: return@synchronized null
+        val updated = current.copy(
+            state = TransferDeliveryState.TRANSFERRING,
+            confirmedRanges = ByteRanges.normalize(receivedRanges, total),
+            verifiedAt = 0L,
+            updatedAt = now,
+            lastError = null
+        )
+        val wasDirty = dirty
+        val prevBatch = batchedMutations
+        val prevLast = lastPersistAt
+        outgoing[key] = updated
+        markDirty()
+        if (!persistLocked(force = true)) {
+            outgoing[key] = current
+            dirty = wasDirty
+            batchedMutations = prevBatch
+            lastPersistAt = prevLast
+            return@synchronized null
+        }
         updated
     }
 
@@ -521,24 +585,31 @@ class TransferStateStore(
         blobIds: List<String> = emptyList(),
         now: Long = clock()
     ): Boolean = synchronized(lock) {
-        val outSnapshot = LinkedHashMap(outgoing)
-        val itemSnapshot = LinkedHashMap(outgoingItems)
         val key = itemKey(targetDeviceId, itemId)
         val current = outgoingItems[key]
+        if (current?.verified == true) return@synchronized true
+        val cleanBlobIds = blobIds.filter { it.isNotBlank() }.distinct()
+        val previousBlobs = LinkedHashMap<String, OutgoingTransfer>()
+        for (blobId in cleanBlobIds) {
+            val bKey = outgoingKey(targetDeviceId, blobId)
+            outgoing[bKey]?.let { previousBlobs[bKey] = it }
+        }
+        val wasDirty = dirty
+        val prevBatch = batchedMutations
+        val prevLast = lastPersistAt
         outgoingItems[key] = (current ?: OutgoingItemDelivery(
             itemId = itemId,
             targetDeviceId = targetDeviceId,
-            blobIds = blobIds.distinct(),
+            blobIds = cleanBlobIds,
             queuedAt = now
         )).copy(
             state = TransferDeliveryState.VERIFIED,
-            blobIds = (current?.blobIds.orEmpty() + blobIds).filter { it.isNotBlank() }.distinct(),
+            blobIds = (current?.blobIds.orEmpty() + cleanBlobIds).filter { it.isNotBlank() }.distinct(),
             verifiedAt = current?.verifiedAt?.takeIf { it > 0L } ?: now,
             updatedAt = now,
             lastError = null
         )
-        for (blobId in blobIds) {
-            if (blobId.isBlank()) continue
+        for (blobId in cleanBlobIds) {
             val bKey = outgoingKey(targetDeviceId, blobId)
             val blob = outgoing[bKey] ?: continue
             outgoing[bKey] = blob.copy(
@@ -549,13 +620,18 @@ class TransferStateStore(
                 lastError = null
             )
         }
+        markDirty()
         val persisted = persistLocked(force = true)
         if (!persisted) {
-            outgoing.clear()
-            outgoing.putAll(outSnapshot)
-            outgoingItems.clear()
-            outgoingItems.putAll(itemSnapshot)
-            dirty = false
+            if (current == null) outgoingItems.remove(key) else outgoingItems[key] = current
+            for (blobId in cleanBlobIds) {
+                val bKey = outgoingKey(targetDeviceId, blobId)
+                val previous = previousBlobs[bKey]
+                if (previous == null) outgoing.remove(bKey) else outgoing[bKey] = previous
+            }
+            dirty = wasDirty
+            batchedMutations = prevBatch
+            lastPersistAt = prevLast
             return@synchronized false
         }
         true
@@ -586,6 +662,8 @@ class TransferStateStore(
             maybePersistLocked()
             return@synchronized fixed
         }
+        // Never rewrite a verified record from conflicting metadata.
+        if (existing != null && existing.verified) return@synchronized existing
         val record = IncomingTransfer(
             transferId = transferId.ifBlank { sha256 },
             sha256 = sha256,
@@ -652,7 +730,10 @@ class TransferStateStore(
 
     fun markIncomingVerified(sha256: String, now: Long = clock()): Boolean = synchronized(lock) {
         val current = incoming[sha256] ?: return@synchronized false
-        val previous = LinkedHashMap(incoming)
+        if (current.verified) return@synchronized true
+        val wasDirty = dirty
+        val prevBatch = batchedMutations
+        val prevLast = lastPersistAt
         incoming[sha256] = current.copy(
             state = TransferDeliveryState.VERIFIED,
             receivedRanges = listOf(ByteRange(0L, current.total)),
@@ -660,11 +741,13 @@ class TransferStateStore(
             updatedAt = now,
             lastError = null
         )
+        markDirty()
         val persisted = persistLocked(force = true)
         if (!persisted) {
-            incoming.clear()
-            incoming.putAll(previous)
-            dirty = false
+            incoming[sha256] = current
+            dirty = wasDirty
+            batchedMutations = prevBatch
+            lastPersistAt = prevLast
             return@synchronized false
         }
         true
@@ -677,15 +760,36 @@ class TransferStateStore(
             val updated = current.copy(
                 state = TransferDeliveryState.TRANSFERRING,
                 receivedRanges = emptyList(),
+                verifiedAt = 0L,
                 attempts = current.attempts + 1,
                 lastError = reason,
                 updatedAt = now
             )
             incoming[sha256] = updated
             markDirty()
+            // The invalidated ranges must never be trusted again, even when
+            // the write fails: keep the sanitized state dirty for retry.
             persistLocked(force = true)
             updated
         }
+
+    /** Forgets an unneeded incoming record (for example an expired transfer). */
+    fun forgetIncoming(sha256: String): Boolean = synchronized(lock) {
+        val current = incoming[sha256] ?: return@synchronized true
+        val wasDirty = dirty
+        val prevBatch = batchedMutations
+        val prevLast = lastPersistAt
+        incoming.remove(sha256)
+        markDirty()
+        if (!persistLocked(force = true)) {
+            incoming[sha256] = current
+            dirty = wasDirty
+            batchedMutations = prevBatch
+            lastPersistAt = prevLast
+            return@synchronized false
+        }
+        true
+    }
 
     fun verifiedIncomingBlobs(): Set<String> = synchronized(lock) {
         incoming.values.filter { it.verified }.map { it.sha256 }.toSet()
@@ -697,18 +801,30 @@ class TransferStateStore(
      */
     fun recoverIncoming(staging: Path, blobVerified: (String) -> Boolean): List<IncomingTransfer> =
         synchronized(lock) {
-            var changed = false
             for ((sha, current) in incoming.toList()) {
                 if (current.verified) continue
                 if (blobVerified(sha)) {
+                    // The blob store already holds hash-validated bytes. Only
+                    // promote to VERIFIED when that fact becomes durable.
+                    val previous = current
+                    val wasDirty = dirty
+                    val prevBatch = batchedMutations
+                    val prevLast = lastPersistAt
+                    val now = clock()
                     incoming[sha] = current.copy(
                         state = TransferDeliveryState.VERIFIED,
                         receivedRanges = listOf(ByteRange(0L, current.total)),
-                        verifiedAt = clock(),
-                        updatedAt = clock(),
+                        verifiedAt = now,
+                        updatedAt = now,
                         lastError = null
                     )
-                    changed = true
+                    markDirty()
+                    if (!persistLocked(force = true)) {
+                        incoming[sha] = previous
+                        dirty = wasDirty
+                        batchedMutations = prevBatch
+                        lastPersistAt = prevLast
+                    }
                     continue
                 }
                 val name = current.tempName.ifBlank { tempNameFor(sha) }
@@ -729,12 +845,11 @@ class TransferStateStore(
                 )
                 if (fixed != current) {
                     incoming[sha] = fixed
-                    changed = true
+                    markDirty()
+                    // Keep the sanitized intervals even if this write fails;
+                    // the durable file is never trusted over the real disk.
+                    persistLocked(force = true)
                 }
-            }
-            if (changed) {
-                markDirty()
-                persistLocked(force = true)
             }
             incoming.values.filter { !it.verified && ByteRanges.covers(it.receivedRanges, it.total) }
         }
@@ -790,7 +905,7 @@ class TransferStateStore(
         attempts: Int,
         error: String,
         now: Long = clock()
-    ): FailedClipboardItem = synchronized(lock) {
+    ): FailedClipboardItem? = synchronized(lock) {
         val key = failedKey(peerDeviceId, item.itemId)
         val existing = failedItems[key]
         val record = FailedClipboardItem(
@@ -801,9 +916,18 @@ class TransferStateStore(
             nextRetryAt = now + failureBackoffMs(maxOf(attempts, 1)),
             lastError = error
         )
+        val wasDirty = dirty
+        val prevBatch = batchedMutations
+        val prevLast = lastPersistAt
         failedItems[key] = record
         markDirty()
-        persistLocked(force = true)
+        if (!persistLocked(force = true)) {
+            if (existing == null) failedItems.remove(key) else failedItems[key] = existing
+            dirty = wasDirty
+            batchedMutations = prevBatch
+            lastPersistAt = prevLast
+            return@synchronized null
+        }
         record
     }
 
@@ -827,6 +951,84 @@ class TransferStateStore(
         removed
     }
 
+    // --- Retention and cleanup -------------------------------------------
+
+    /**
+     * Explicit expiry policy for persisted transfers. Stalled transfers are
+     * forgotten after [staleMs]; verified completion records are retained for
+     * [verifiedRetentionMs] and then dropped so `transfer-state.json` cannot
+     * grow without bound. Staging files of dropped incoming transfers are
+     * removed only after the state write succeeds.
+     */
+    fun pruneTransfers(
+        staging: Path? = null,
+        now: Long = clock(),
+        staleMs: Long = DEFAULT_STALE_TRANSFER_MS,
+        verifiedRetentionMs: Long = DEFAULT_VERIFIED_RETENTION_MS
+    ): Int = synchronized(lock) {
+        val outSnapshot = LinkedHashMap(outgoing)
+        val itemSnapshot = LinkedHashMap(outgoingItems)
+        val inSnapshot = LinkedHashMap(incoming)
+        val wasDirty = dirty
+        val prevBatch = batchedMutations
+        val prevLast = lastPersistAt
+        val temps = ArrayList<Path>()
+        var removed = 0
+
+        val expiredOutgoing = outgoing.filterValues { record ->
+            if (record.verified) {
+                expired(record.updatedAt.takeIf { it > 0L } ?: record.verifiedAt, now, verifiedRetentionMs)
+            } else {
+                expired(record.updatedAt.takeIf { it > 0L } ?: record.queuedAt, now, staleMs)
+            }
+        }.keys
+        for (key in expiredOutgoing) {
+            outgoing.remove(key)
+            removed++
+        }
+        val expiredItems = outgoingItems.filterValues { delivery ->
+            if (delivery.verified) {
+                expired(delivery.updatedAt.takeIf { it > 0L } ?: delivery.verifiedAt, now, verifiedRetentionMs)
+            } else {
+                expired(delivery.updatedAt.takeIf { it > 0L } ?: delivery.queuedAt, now, staleMs)
+            }
+        }.keys
+        for (key in expiredItems) {
+            outgoingItems.remove(key)
+            removed++
+        }
+        val expiredIncoming = incoming.filterValues { transfer ->
+            if (transfer.verified) {
+                expired(transfer.updatedAt.takeIf { it > 0L } ?: transfer.verifiedAt, now, verifiedRetentionMs)
+            } else {
+                expired(transfer.updatedAt.takeIf { it > 0L } ?: transfer.createdAt, now, staleMs)
+            }
+        }
+        for ((sha, transfer) in expiredIncoming) {
+            incoming.remove(sha)
+            staging?.let { dir ->
+                temps.add(dir.resolve(transfer.tempName.ifBlank { tempNameFor(sha) }))
+            }
+            removed++
+        }
+        if (removed == 0) return@synchronized 0
+        markDirty()
+        if (!persistLocked(force = true)) {
+            outgoing.clear(); outgoing.putAll(outSnapshot)
+            outgoingItems.clear(); outgoingItems.putAll(itemSnapshot)
+            incoming.clear(); incoming.putAll(inSnapshot)
+            dirty = wasDirty
+            batchedMutations = prevBatch
+            lastPersistAt = prevLast
+            return@synchronized 0
+        }
+        for (temp in temps) runCatching { Files.deleteIfExists(temp) }
+        removed
+    }
+
+    private fun expired(timestamp: Long, now: Long, ttlMs: Long): Boolean =
+        timestamp > 0L && ttlMs >= 0L && now - timestamp > ttlMs
+
     // --- Garbage collection protection -----------------------------------
 
     /**
@@ -841,6 +1043,9 @@ class TransferStateStore(
         }
         for (delivery in outgoingItems.values) {
             if (!delivery.verified) protected += delivery.blobIds
+        }
+        for (transfer in incoming.values) {
+            if (!transfer.verified) protected += transfer.sha256
         }
         for (pending in pendingItems.values) {
             pending.item.textRef.takeIf { it.isNotBlank() }?.let { protected += it }
@@ -877,7 +1082,10 @@ class TransferStateStore(
     /** Writes the state file atomically. Returns false on any write failure. */
     private fun persistLocked(force: Boolean): Boolean {
         if (!force && !dirty) return true
-        if (!dirty) return true
+        if (failWrites()) {
+            log.warn("could not write transfer state at {}: injected write failure", file)
+            return false
+        }
         var tmp: Path? = null
         return try {
             val parent = file.toAbsolutePath().parent
@@ -890,7 +1098,12 @@ class TransferStateStore(
                 pendingItems = pendingItems.values.toList(),
                 failedItems = failedItems.values.toList()
             )
-            Files.write(tmp, json.encodeToString(StateFile.serializer(), payload).toByteArray(Charsets.UTF_8))
+            val bytes = json.encodeToString(StateFile.serializer(), payload).toByteArray(Charsets.UTF_8)
+            FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { channel ->
+                val buffer = ByteBuffer.wrap(bytes)
+                while (buffer.hasRemaining()) channel.write(buffer)
+                channel.force(true)
+            }
             Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             dirty = false
             batchedMutations = 0
@@ -931,5 +1144,11 @@ class TransferStateStore(
     companion object {
         private val SHA256_PATTERN = Regex("^[0-9a-f]{64}$")
         const val DEFAULT_FAILED_RETENTION_MS = 7L * 24 * 60 * 60 * 1000
+
+        /** Unfinished transfers untouched for this long are abandoned. */
+        const val DEFAULT_STALE_TRANSFER_MS = 7L * 24 * 60 * 60 * 1000
+
+        /** Completion metadata kept for history/reconciliation before pruning. */
+        const val DEFAULT_VERIFIED_RETENTION_MS = 30L * 24 * 60 * 60 * 1000
     }
 }

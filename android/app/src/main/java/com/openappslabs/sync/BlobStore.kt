@@ -20,7 +20,10 @@ import org.slf4j.LoggerFactory
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * Content-addressed store for clipboard binaries (images, files).
@@ -36,6 +39,18 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
 
     /** Extra dynamic references (pending transfers, recoverable failures). */
     private val referenceProviders = java.util.concurrent.CopyOnWriteArrayList<() -> Set<String>>()
+
+    /** Temp files currently being written must never be removed by GC. */
+    private val activeParts = ConcurrentHashMap.newKeySet<String>()
+
+    /** Last verified stat stamp per id; avoids rehashing unchanged files. */
+    private val verifiedStamps = ConcurrentHashMap<String, Stamp>()
+
+    private data class Stamp(
+        val size: Long,
+        val modifiedAtNanos: Long,
+        val fileKey: Any?
+    )
 
     fun addReferenceProvider(provider: () -> Set<String>) {
         referenceProviders += provider
@@ -55,11 +70,24 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
             error("sha256 mismatch: announced $expectedId, got $id")
         }
         val target = dir.resolve(id)
-        if (!Files.exists(target)) {
+        // An existing file with the right name is not proof of the right
+        // content: replace it when its hash no longer matches the id.
+        if (!isIntact(id)) {
             val tmp = Files.createTempFile(dir, "blob-", ".part")
-            Files.write(tmp, bytes)
-            Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            val partName = tmp.fileName.toString()
+            activeParts += partName
+            try {
+                Files.write(tmp, bytes)
+                syncFile(tmp)
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (error: Throwable) {
+                runCatching { Files.deleteIfExists(tmp) }
+                throw error
+            } finally {
+                activeParts.remove(partName)
+            }
         }
+        rememberVerified(id, target)
         id
     }
 
@@ -73,7 +101,11 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
 
     /** Streams the file and checks that its SHA-256 still matches its id. */
     fun verify(id: String): Boolean {
-        val file = path(id) ?: return false
+        val key = id.lowercase()
+        val file = path(key) ?: run {
+            verifiedStamps.remove(key)
+            return false
+        }
         return runCatching {
             val digest = MessageDigest.getInstance("SHA-256")
             Files.newInputStream(file).use { input ->
@@ -85,8 +117,38 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
                 }
             }
             val actual = digest.digest().joinToString("") { "%02x".format(it) }
-            actual.equals(id, ignoreCase = true)
-        }.getOrDefault(false)
+            val matches = actual.equals(key, ignoreCase = true)
+            if (matches) rememberVerified(key, file) else verifiedStamps.remove(key)
+            matches
+        }.onFailure { verifiedStamps.remove(key) }.getOrDefault(false)
+    }
+
+    /**
+     * Checks integrity using a cached file stamp. Unchanged files verified in
+     * this process are not hashed again; a different size/mtime (or a missing
+     * file) forces a fresh SHA-256 check and can never inherit old trust.
+     */
+    fun isIntact(id: String): Boolean {
+        val key = id.lowercase()
+        val file = path(key) ?: run {
+            verifiedStamps.remove(key)
+            return false
+        }
+        val stamp = stampOf(file) ?: return false
+        val cached = verifiedStamps[key]
+        if (cached != null && cached == stamp) return true
+        return verify(key)
+    }
+
+    private fun stampOf(file: Path): Stamp? = runCatching {
+        val attrs = Files.readAttributes(file, BasicFileAttributes::class.java)
+        Stamp(attrs.size(), attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS), attrs.fileKey())
+    }.getOrNull()
+
+    private fun rememberVerified(id: String, file: Path) {
+        val key = id.lowercase()
+        val stamp = stampOf(file)
+        if (stamp != null) verifiedStamps[key] = stamp else verifiedStamps.remove(key)
     }
 
     /**
@@ -96,6 +158,8 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
     fun putStream(input: java.io.InputStream, expectedId: String = ""): Result<String> = runCatching {
         Files.createDirectories(dir)
         val tmp = Files.createTempFile(dir, "blob-", ".part")
+        val partName = tmp.fileName.toString()
+        activeParts += partName
         val digest = MessageDigest.getInstance("SHA-256")
         try {
             Files.newOutputStream(tmp).use { output ->
@@ -111,22 +175,36 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
             if (expectedId.isNotBlank() && !expectedId.equals(id, ignoreCase = true)) {
                 error("sha256 mismatch: announced $expectedId, got $id")
             }
+            // Flush the validated bytes before the atomic rename so a VERIFIED
+            // state can never point at a file whose content was not durable.
+            syncFile(tmp)
             val target = dir.resolve(id)
-            if (Files.exists(target)) {
+            if (isIntact(id)) {
                 Files.deleteIfExists(tmp)
             } else {
+                // Replace a corrupt pre-existing file with the validated bytes.
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             }
+            rememberVerified(id, target)
             id
         } catch (error: Throwable) {
             runCatching { Files.deleteIfExists(tmp) }
             throw error
+        } finally {
+            activeParts.remove(partName)
         }
+    }
+
+    private fun syncFile(file: Path) {
+        runCatching {
+            java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.WRITE).use { it.force(true) }
+        }.onFailure { log.warn("could not fsync blob {}: {}", file.fileName, it.message) }
     }
 
     /** Drops the bytes of [id]; the caller already checked no name uses it. */
     fun remove(id: String) {
         if (!isValidId(id)) return
+        verifiedStamps.remove(id.lowercase())
         runCatching { Files.deleteIfExists(dir.resolve(id.lowercase())) }
             .onFailure { log.warn("could not remove blob {}: {}", id, it.message) }
     }
@@ -162,6 +240,7 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
             var total = files.sumOf { Files.size(it.first) }
             for ((file, modified) in files) {
                 val id = file.fileName.toString()
+                if (id in activeParts) continue
                 if (id in protected || id.substringBefore(".part") in protected) continue
                 // Órfão só sai depois da carência: o par que estava offline
                 // ainda pode estar puxando o payload de um item recém-podado.
@@ -169,6 +248,7 @@ class BlobStore(dataDir: Path, private val maxTotalBytes: Long = DEFAULT_MAX_TOT
                 if (!orphanTooOld && total <= maxTotalBytes) continue
                 val size = Files.size(file)
                 Files.deleteIfExists(file)
+                verifiedStamps.remove(id.lowercase())
                 total -= size
             }
         }.onFailure { log.warn("blob collection failed: {}", it.message) }

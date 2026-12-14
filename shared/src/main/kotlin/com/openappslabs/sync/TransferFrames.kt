@@ -56,7 +56,9 @@ data class RelayClipQueryFrame(
     val requesterDeviceId: String = "",
     val transferIds: List<String> = emptyList(),
     val blobIds: List<String> = emptyList(),
-    val itemIds: List<String> = emptyList()
+    val itemIds: List<String> = emptyList(),
+    /** Transfer protocol version; old frames decode as 1. */
+    val protocol: Int = 1
 )
 
 /**
