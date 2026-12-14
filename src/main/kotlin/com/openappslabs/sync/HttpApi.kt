@@ -66,6 +66,7 @@ fun Application.configureSyncApi(
     heavyQueue: HeavyTransferQueue? = null,
     /** Called after the hub URL/token changes, so remote presence restarts. */
     onHubChanged: (() -> Unit)? = null,
+    syncSecurity: SyncSecurity? = null,
     networkKind: () -> NetworkKind = { NetworkDetector.current() }
 ) {
     val json = Json {
@@ -147,6 +148,10 @@ fun Application.configureSyncApi(
         if (store != null && universalBlobs != null) {
             appStreamsRoutes("/v1/apps", database, store, universalBlobs, config, clipboard, orchestrator.activity(), orchestrator::requestStreamConverge)
             appStreamsRoutes("/api/v1/apps", database, store, universalBlobs, config, clipboard, orchestrator.activity(), orchestrator::requestStreamConverge)
+        }
+        if (syncSecurity != null) {
+            syncSecurityRoutes("/v1/security", database, syncSecurity)
+            syncSecurityRoutes("/api/v1/security", database, syncSecurity)
         }
 
         // "Sync now" of an app on this machine: run one streams round on the

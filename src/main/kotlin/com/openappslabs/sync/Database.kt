@@ -589,6 +589,8 @@ class Database(private val file: Path) {
                 origin_device_id TEXT NOT NULL DEFAULT '',
                 deleted INTEGER NOT NULL DEFAULT 0,
                 deleted_at INTEGER NOT NULL DEFAULT 0,
+                security_profile TEXT NOT NULL DEFAULT 'LEGACY',
+                security_version INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (app_id, atena_id)
             )
             """.trimIndent(),
@@ -627,10 +629,87 @@ class Database(private val file: Path) {
                 created_at INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
-            "CREATE INDEX IF NOT EXISTS index_pending_transfers_created ON pending_transfers (created_at)"
+            "CREATE INDEX IF NOT EXISTS index_pending_transfers_created ON pending_transfers (created_at)",
+            // Security Core additive tables. The daemon only transports opaque
+            // signed records and ciphertext envelopes; it never receives content keys.
+            """
+            CREATE TABLE IF NOT EXISTS security_authority (
+                authority_id TEXT PRIMARY KEY,
+                authority_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS security_records (
+                record_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT '',
+                payload TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            "CREATE INDEX IF NOT EXISTS index_security_records_kind ON security_records (kind)",
+            """
+            CREATE TABLE IF NOT EXISTS recovery_vaults (
+                user_id INTEGER PRIMARY KEY,
+                vault_json TEXT NOT NULL,
+                vault_id TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 0,
+                authority_epoch INTEGER NOT NULL DEFAULT 0,
+                policy_version INTEGER NOT NULL DEFAULT 0,
+                payload_sha256 TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS recovery_requests (
+                request_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                consumed_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS recovery_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            "CREATE INDEX IF NOT EXISTS index_recovery_audit_user ON recovery_audit (user_id, at)",
+            """
+            CREATE TABLE IF NOT EXISTS account_totp (
+                user_id INTEGER PRIMARY KEY,
+                secret TEXT NOT NULL DEFAULT '',
+                confirmed INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS account_backup_codes (
+                user_id INTEGER NOT NULL,
+                code_hash TEXT NOT NULL,
+                consumed_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, code_hash)
+            )
+            """.trimIndent()
         )
         connection.createStatement().use { statement ->
             statements.forEach { statement.execute(it) }
+        }
+        ensureColumn(connection, "app_streams", "security_profile", "TEXT NOT NULL DEFAULT 'LEGACY'")
+        ensureColumn(connection, "app_streams", "security_version", "INTEGER NOT NULL DEFAULT 0")
+    }
+
+    /** Adds [column] to [table] when an older database does not have it yet. */
+    private fun ensureColumn(connection: Connection, table: String, column: String, ddl: String) {
+        val exists = connection.queryList("PRAGMA table_info($table)") { it.getString("name") }
+            .contains(column)
+        if (!exists) {
+            connection.createStatement().use { it.execute("ALTER TABLE $table ADD COLUMN $column $ddl") }
+            log.info("added column {}.{} (schema upgrade)", table, column)
         }
     }
 

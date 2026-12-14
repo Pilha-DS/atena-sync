@@ -63,6 +63,7 @@ class AndroidServer(private val context: Context) : AutoCloseable {
     private var pairing: PairingService? = null
     private var instances: InstanceRegistry? = null
     private var lanPresence: LanPresence? = null
+    private var syncSecurity: SyncSecurity? = null
 
     val token: String get() = database?.authToken().orEmpty()
     val deviceId: String get() = database?.deviceId().orEmpty()
@@ -120,6 +121,8 @@ class AndroidServer(private val context: Context) : AutoCloseable {
         db.init(PairingPrefs.token(context), null)
         database = db
         this.config = config
+        val security = SyncSecurity(db, config.dataDir)
+        syncSecurity = security
 
         val policy = TransportPolicy(platformHostsPc = false)
         policy.loadFromDatabase(db)
@@ -433,6 +436,7 @@ class AndroidServer(private val context: Context) : AutoCloseable {
                 notificationApplier = notifApplier,
                 onNotificationPublished = { item -> notificationSync?.publishToPeers(item) },
                 onHubChanged = { agent.reload() },
+                syncSecurity = security,
                 networkKind = { NetworkDetector.current() }
             )
         }.also { it.start(wait = false) }
@@ -461,6 +465,7 @@ class AndroidServer(private val context: Context) : AutoCloseable {
                 notificationApplier = notifApplier,
                 onNotificationPublished = { item -> notificationSync?.publishToPeers(item) },
                 onHubChanged = { agent.reload() },
+                syncSecurity = security,
                 networkKind = { NetworkDetector.current() }
             )
         }.also { it.start(wait = false) }
