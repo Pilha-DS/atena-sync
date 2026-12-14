@@ -92,9 +92,9 @@ class NotificationWatcher(
     /**
      * Shows a notification on this desktop.
      *
-     * Used by the relay commands (`notify`) as well as by the mirror, so the
-     * bridge app name and the echo suppression stay in one place: a command
-     * notification is not republished as an item of its own.
+     * Used by the relay as well as by the mirror, so the bridge app name and
+     * the echo suppression stay in one place: a relayed notification is not
+     * republished as an item of its own.
      */
     fun show(title: String, body: String, urgency: Int = 1): Boolean {
         echoKeys += fingerprint(NotificationService.BRIDGE_APP_NAME, title, body)

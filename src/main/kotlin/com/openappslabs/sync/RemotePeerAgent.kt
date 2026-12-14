@@ -56,8 +56,9 @@ class RemotePeerAgent(
     private val deviceName: String,
     private val identity: () -> AgentIdentity,
     /**
-     * Inbox poll interval. This *is* the latency of a signed command: the
-     * server cannot wake the daemon, so the frame waits for the next poll.
+     * Inbox poll interval. This *is* the latency of a frame that arrives
+     * without the socket: the peer cannot wake the daemon, so the frame waits
+     * for the next poll.
      */
     private val inboxPollMs: Long = DEFAULT_INBOX_POLL_MS,
     /** Keep a socket open instead of waiting for the poll; see [Config]. */
@@ -104,18 +105,9 @@ class RemotePeerAgent(
     @Volatile
     private var relay: RelayClipboard? = null
 
-    /** Wired after construction: commands from the Jarvis server land here. */
-    @Volatile
-    private var commands: RelayCommands? = null
-
     /** Wired after construction: the relay pushes through the client owned here. */
     fun attachRelay(value: RelayClipboard) {
         relay = value
-    }
-
-    /** Wired after construction: signed commands addressed to this PC. */
-    fun attachCommands(value: RelayCommands) {
-        commands = value
     }
 
     /** The hub client, for the paths that push frames outside the tick. */
@@ -317,7 +309,6 @@ class RemotePeerAgent(
         for (frame in frames) {
             through = maxOf(through, frame.seq)
             if (relay?.handle(frame) == true) continue
-            if (commands?.handle(frame) == true) continue
             if (frame.kind != "appreq") continue
             val request = runCatching {
                 json.decodeFromString(RelayAppRequest.serializer(), frame.payload)

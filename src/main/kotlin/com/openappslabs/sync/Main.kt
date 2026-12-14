@@ -315,28 +315,6 @@ fun main(args: Array<String>) {
     notificationSync.attachRelay(relayClipboard)
     relayClipboard.start()
 
-    // Commands from the Jarvis server: the relay is the only lane into a home
-    // network, and the Ed25519 signature is the boundary — a leaked hub token
-    // fills the queue but executes nothing. Without `commands.pub` this stays
-    // idle, so installing it is the switch.
-    val relayCommands = RelayCommands(
-        database = database,
-        config = config,
-        notify = { title, body, urgency -> notificationWatcher.show(title, body, urgency) },
-        localIp = { lanIpv4Host().orEmpty() },
-        push = { toDeviceId, kind, payload ->
-            val client = remoteAgent.hubClient()
-            client != null && client.reachable() && client.pushFrame(
-                toDeviceId = "$toDeviceId.relay",
-                fromDeviceId = database.deviceId(),
-                kind = kind,
-                payload = payload,
-                ttlSeconds = 120
-            )
-        }
-    )
-    remoteAgent.attachCommands(relayCommands)
-
     val mdns = if (config.disableMdns) {
         null
     } else {
