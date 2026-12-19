@@ -16,6 +16,8 @@
 
 package com.openappslabs.sync
 
+import com.openappslabs.sync.runtime.ModuleStatusDto
+
 import com.openappslabs.atena.sdk.selection.MethodWeights
 import com.openappslabs.atena.sdk.selection.StabilityConfig
 import com.openappslabs.atena.sdk.selection.TransportPlan
@@ -477,6 +479,7 @@ data class StatusResponse(
     val replicas: ReplicaCounts = ReplicaCounts(),
     val transports: List<TransportDto> = emptyList(),
     val network: String = "unknown",
+    val modules: List<ModuleStatusDto> = emptyList(),
     val serverTime: Long = 0L
 )
 

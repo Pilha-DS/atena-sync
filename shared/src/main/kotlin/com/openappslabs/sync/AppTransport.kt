@@ -159,3 +159,27 @@ class HubAppTransport(
 
 private fun isApPeer(peer: DiscoveredPeer): Boolean =
     peer.host.startsWith("${ApManager.DEFAULT_SUBNET}.")
+
+
+/**
+ * Late-bound transport lane: lets the universal stream replication include a
+ * lane whose concrete transport is only created when its module activates
+ * (for example the remote P2P lane, which depends on the hub client).
+ */
+class DynamicAppTransport(
+    override val id: String,
+    private val provider: () -> AppTransport?
+) : AppTransport {
+    override val usesInternet: Boolean get() = provider()?.usesInternet == true
+
+    override fun available(peer: DiscoveredPeer): Boolean = provider()?.available(peer) == true
+
+    override suspend fun list(peer: DiscoveredPeer): List<AppStreamSummaryDto>? =
+        provider()?.list(peer)
+
+    override suspend fun pull(peer: DiscoveredPeer, appId: String, atenaId: String): AppStreamDto? =
+        provider()?.pull(peer, appId, atenaId)
+
+    override suspend fun push(peer: DiscoveredPeer, snapshot: AppStreamDto): Boolean =
+        provider()?.push(peer, snapshot) ?: false
+}

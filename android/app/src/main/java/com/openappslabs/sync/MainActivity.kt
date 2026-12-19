@@ -1683,6 +1683,7 @@ class MainActivity : Activity() {
                     )
                     SyncApp.serverOrNull()?.orchestrator()?.refreshHubLink()
                 }
+                SyncApp.serverOrNull()?.onHubConfigChanged()
                 ui.toast("Hub salvo")
                 refreshAsync()
             }
@@ -2315,13 +2316,15 @@ class MainActivity : Activity() {
                 policy.apply(mapOf(id to enabled))
                 server.database()?.let { policy.persist(it) }
             }
+            server.onConfigChanged()
             ui.toast("Transportes atualizados")
             refreshAsync()
         }
     }
 
     private fun runPairAction(kind: String, deviceId: String) {
-        val pairing = SyncApp.serverOrNull()?.pairing() ?: run {
+        val server = SyncApp.serverOrNull()
+        val pairing = server?.pairing() ?: run {
             ui.toast("Serviço não está pronto")
             return
         }
@@ -2334,6 +2337,7 @@ class MainActivity : Activity() {
                     else -> PairActionResponse(ok = false, message = "ação desconhecida")
                 }
             }
+            server.onConfigChanged()
             ui.toast(result.message)
             refreshAsync()
         }
@@ -2637,6 +2641,7 @@ class MainActivity : Activity() {
         }
         uiScope.launch {
             withContext(Dispatchers.IO) { db.setApAutoConnect(enabled) }
+            SyncApp.serverOrNull()?.onConfigChanged()
             ui.toast(if (enabled) "Conexão automática do AP ligada" else "Conexão automática do AP desligada")
             refreshAsync()
         }
@@ -2650,6 +2655,7 @@ class MainActivity : Activity() {
                 db.setApRoleMode(role)
                 server.policy()?.applyApRoleOverride(role)
             }
+            server.onConfigChanged()
             ui.toast("Papel do AP: ${ApAuto.label(role)}")
             refreshAsync()
         }

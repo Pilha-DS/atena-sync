@@ -37,6 +37,7 @@ import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -71,9 +72,22 @@ class ClipboardSync(
         database.setPeerPullCursor(peer, cursor, stream)
     },
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val http: HttpClient = defaultClient()
+    http: HttpClient? = null
 ) {
     private val log = LoggerFactory.getLogger(ClipboardSync::class.java)
+    private val injectedHttp: HttpClient? = http
+    @Volatile
+    private var ownedHttp: HttpClient? = null
+    @Volatile
+    private var job: Job? = null
+
+    private fun client(): HttpClient {
+        injectedHttp?.let { return it }
+        ownedHttp?.let { return it }
+        return synchronized(this) {
+            ownedHttp ?: defaultClient().also { ownedHttp = it }
+        }
+    }
     private val cursors = HashMap<String, Long>()
 
     init {
@@ -87,7 +101,7 @@ class ClipboardSync(
     /** One warning per peer, not one per item, when the direct lane is down. */
     private val warned = HashMap<String, Long>()
 
-    fun attachRelay(value: RelayClipboard) {
+    fun attachRelay(value: RelayClipboard?) {
         relay = value
     }
 
@@ -95,14 +109,22 @@ class ClipboardSync(
     private val blobFailures = HashMap<String, Int>()
 
     fun start() {
-        if (!config.clipboardEnabled) return
-        scope.launch {
-            while (scope.isActive) {
+        if (!config.clipboardEnabled || job?.isActive == true) return
+        job = scope.launch {
+            while (scope.isActive && job?.isActive == true) {
                 runCatching { pullAll() }
                     .onFailure { log.debug("clipboard pull failed: {}", it.message) }
                 delay(PULL_INTERVAL_MS)
             }
         }
+    }
+
+    /** Stops the pull loop and releases the HTTP client created here. */
+    fun stop() {
+        job?.cancel()
+        job = null
+        val owned = synchronized(this) { ownedHttp.also { ownedHttp = null } }
+        if (owned != null) runCatching { owned.close() }
     }
 
     /** Pushes a freshly captured item to every known peer. */
@@ -122,7 +144,7 @@ class ClipboardSync(
                         noteDirectFailure(peer.deviceId, null)
                         continue
                     }
-                    http.post("$base/v1/clipboard/publish") {
+                    client().post("$base/v1/clipboard/publish") {
                         token()
                         contentType(ContentType.Application.Json)
                         setBody(stored)
@@ -151,7 +173,7 @@ class ClipboardSync(
             val base = baseUrl(peer)
             val since = cursorFor(peer.deviceId)
             val response = runCatching {
-                http.get("$base/v1/clipboard") {
+                client().get("$base/v1/clipboard") {
                     token()
                     parameter("since", since)
                     parameter("limit", 100)
@@ -299,7 +321,7 @@ class ClipboardSync(
             // let putStream replace it atomically.
             if (blobs.isIntact(blob.blobId)) continue
             val response = runCatching {
-                http.get("$base/v1/blobs/${blob.blobId}") {
+                client().get("$base/v1/blobs/${blob.blobId}") {
                     token()
                     timeout { requestTimeoutMillis = 60_000 }
                 }
@@ -341,7 +363,7 @@ class ClipboardSync(
             if (!blobs.isIntact(blob.blobId)) return null
             val file = blobs.path(blob.blobId) ?: return null
             val response = runCatching {
-                http.post("$base/v1/blobs") {
+                client().post("$base/v1/blobs") {
                     token()
                     header("X-Atena-Sha256", blob.blobId)
                     setBody(LocalFileContent(file.toFile(), ContentType.Application.OctetStream))

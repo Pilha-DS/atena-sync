@@ -17,6 +17,9 @@
 package com.openappslabs.sync
 
 import io.ktor.utils.io.jvm.javaio.toInputStream
+import com.openappslabs.sync.runtime.DemandSource
+import com.openappslabs.sync.runtime.ModuleSupervisor
+import com.openappslabs.sync.runtime.ModulesResponse
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
@@ -64,8 +67,13 @@ fun Application.configureSyncApi(
     /** Called after the hub URL/token changes, so remote presence restarts. */
     onHubChanged: (() -> Unit)? = null,
     syncSecurity: SyncSecurity? = null,
-    networkKind: () -> NetworkKind = { NetworkDetector.current() }
+    networkKind: () -> NetworkKind = { NetworkDetector.current() },
+    modules: ModuleSupervisor? = null
 ) {
+    suspend fun demand(id: String, source: DemandSource = DemandSource.REQUEST) {
+        modules?.touch(id, source)
+    }
+
     val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -135,8 +143,17 @@ fun Application.configureSyncApi(
             if (!onLoopback && !authorize(call, database)) return@get
             call.respond(
                 buildStatusResponse(
-                    database, orchestrator, connections, peers, config, networkKind
+                    database, orchestrator, connections, peers, config, networkKind, modules
                 )
+            )
+        }
+
+        get("/v1/modules") {
+            val onLoopback = call.request.local.remoteHost in LOOPBACK_HOSTS
+            if (!onLoopback && !authorize(call, database)) return@get
+            val supervisor = modules
+            call.respond(
+                ModulesResponse(modules = supervisor?.statuses() ?: emptyList())
             )
         }
 
@@ -229,7 +246,9 @@ fun Application.configureSyncApi(
 
         post("/v1/pair/complete") {
             val body = call.receive<PairComplete>()
-            call.respond(pairing.receiveComplete(body))
+            val response = pairing.receiveComplete(body)
+            modules?.refresh()
+            call.respond(response)
         }
 
         // Firewall-safe: requester pulls acceptance published by the peer.
@@ -245,6 +264,7 @@ fun Application.configureSyncApi(
             if (complete == null) {
                 call.respond(HttpStatusCode.NoContent)
             } else {
+                modules?.refresh()
                 call.respond(complete)
             }
         }
@@ -264,7 +284,9 @@ fun Application.configureSyncApi(
                 return@post
             }
             val body = call.receive<PairDeviceRequest>()
-            call.respond(pairing.accept(body.deviceId))
+            val response = pairing.accept(body.deviceId)
+            modules?.refresh()
+            call.respond(response)
         }
 
         post("/v1/pair/reject") {
@@ -311,6 +333,8 @@ fun Application.configureSyncApi(
             )
             connections.policy().persist(database)
             orchestrator.refreshHubLink()
+            modules?.signal(DemandSource.CONFIG_CHANGED)
+            modules?.restart("ap_auto")
             val network = networkKind()
             val hubConfigured = !database.hubUrl().isNullOrBlank() && !database.hubToken().isNullOrBlank()
             call.respond(
@@ -337,6 +361,7 @@ fun Application.configureSyncApi(
             val body = call.receive<HubConfigRequest>()
             database.setHub(body.url, body.token)
             orchestrator.refreshHubLink()
+            modules?.signal(DemandSource.HUB_CONFIG_CHANGED)
             onHubChanged?.invoke()
             val url = database.hubUrl().orEmpty()
             call.respond(HubConfigResponse(url = url, configured = url.isNotBlank()))
@@ -396,6 +421,7 @@ fun Application.configureSyncApi(
             body.auto_connect?.let { database.setApAutoConnect(it) }
             body.role?.let { database.setApRoleMode(it) }
             connections.policy().applyApRoleOverride(database.apRoleMode())
+            modules?.restart("ap_auto")
             call.respond(
                 ApSettingsResponse(
                     autoConnect = database.apAutoConnect(),
@@ -771,6 +797,7 @@ fun Application.configureSyncApi(
 
         get("/v1/clipboard") {
             if (!authorize(call, database)) return@get
+            demand("clipboard")
             val service = clipboard
             if (service == null) {
                 call.respond(HttpStatusCode.NotImplemented, ErrorResponse("clipboard disabled"))
@@ -784,6 +811,7 @@ fun Application.configureSyncApi(
 
         post("/v1/clipboard/publish") {
             if (!authorize(call, database)) return@post
+            demand("clipboard")
             val service = clipboard
             if (service == null) {
                 call.respond(HttpStatusCode.NotImplemented, ErrorResponse("clipboard disabled"))
@@ -809,6 +837,7 @@ fun Application.configureSyncApi(
 
         post("/v1/clipboard/applied") {
             if (!authorize(call, database)) return@post
+            demand("clipboard")
             val service = clipboard
             if (service == null) {
                 call.respond(HttpStatusCode.NotImplemented, ErrorResponse("clipboard disabled"))
@@ -829,6 +858,7 @@ fun Application.configureSyncApi(
                 call.respond(HttpStatusCode.Forbidden, ErrorResponse("state only on loopback"))
                 return@get
             }
+            demand("clipboard")
             val service = clipboard
             if (service == null) {
                 call.respond(ClipboardStateResponse(enabled = false))
@@ -843,6 +873,7 @@ fun Application.configureSyncApi(
                 call.respond(HttpStatusCode.Forbidden, ErrorResponse("pause only on loopback"))
                 return@put
             }
+            demand("clipboard")
             val service = clipboard
             if (service == null) {
                 call.respond(HttpStatusCode.NotImplemented, ErrorResponse("clipboard disabled"))
@@ -859,6 +890,7 @@ fun Application.configureSyncApi(
                 call.respond(HttpStatusCode.Forbidden, ErrorResponse("reapply only on loopback"))
                 return@post
             }
+            demand("clipboard")
             val itemId = call.request.queryParameters["itemId"].orEmpty()
             val item = clipboard?.find(itemId)
             if (item == null) {
@@ -876,12 +908,14 @@ fun Application.configureSyncApi(
                 call.respond(HttpStatusCode.Forbidden, ErrorResponse("clear only on loopback"))
                 return@post
             }
+            demand("clipboard")
             clipboard?.clear()
             call.respond(OkResponse())
         }
 
         get("/v1/notifications") {
             if (!authorize(call, database)) return@get
+            demand("notifications")
             val service = notifications
             if (service == null) {
                 call.respond(HttpStatusCode.NotImplemented, ErrorResponse("notifications disabled"))
@@ -895,6 +929,7 @@ fun Application.configureSyncApi(
 
         post("/v1/notifications/publish") {
             if (!authorize(call, database)) return@post
+            demand("notifications")
             val service = notifications
             if (service == null) {
                 call.respond(HttpStatusCode.NotImplemented, ErrorResponse("notifications disabled"))
@@ -926,6 +961,7 @@ fun Application.configureSyncApi(
                 call.respond(HttpStatusCode.Forbidden, ErrorResponse("state only on loopback"))
                 return@get
             }
+            demand("notifications")
             val service = notifications
             if (service == null) {
                 call.respond(NotificationStateResponse(enabled = false))
@@ -940,6 +976,7 @@ fun Application.configureSyncApi(
                 call.respond(HttpStatusCode.Forbidden, ErrorResponse("pause only on loopback"))
                 return@put
             }
+            demand("notifications")
             val service = notifications
             if (service == null) {
                 call.respond(HttpStatusCode.NotImplemented, ErrorResponse("notifications disabled"))
@@ -956,6 +993,7 @@ fun Application.configureSyncApi(
                 call.respond(HttpStatusCode.Forbidden, ErrorResponse("reapply only on loopback"))
                 return@post
             }
+            demand("notifications")
             val itemId = call.request.queryParameters["itemId"].orEmpty()
             val item = notifications?.find(itemId)
             if (item == null) {
@@ -973,6 +1011,7 @@ fun Application.configureSyncApi(
                 call.respond(HttpStatusCode.Forbidden, ErrorResponse("clear only on loopback"))
                 return@post
             }
+            demand("notifications")
             notifications?.clear()
             call.respond(OkResponse())
         }

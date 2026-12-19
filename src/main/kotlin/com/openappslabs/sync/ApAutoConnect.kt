@@ -19,9 +19,10 @@ package com.openappslabs.sync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 
 /**
@@ -46,6 +47,7 @@ class ApAutoConnect(
 ) {
     private val log = LoggerFactory.getLogger(ApAutoConnect::class.java)
     private var job: Job? = null
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     @Volatile
     private var hostedByAuto = false
@@ -55,12 +57,14 @@ class ApAutoConnect(
     private var lastJoinAttemptAt = 0L
 
     fun start() {
-        job?.cancel()
+        if (job?.isActive == true) return
         job = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 runCatching { tick() }
                     .onFailure { log.debug("AP auto-connect tick failed: {}", it.message) }
-                delay(TICK_MS)
+                // Event-driven: network/config/peer changes wake the loop.
+                // The slow reconciliation period is only a safety net.
+                withTimeoutOrNull(RECONCILE_MS) { wakeSignal.receive() }
             }
         }
     }
@@ -68,6 +72,11 @@ class ApAutoConnect(
     fun stop() {
         job?.cancel()
         job = null
+    }
+
+    /** Requests an immediate reconciliation (config, peer or network change). */
+    fun wake() {
+        wakeSignal.trySend(Unit)
     }
 
     private suspend fun tick() {
@@ -156,7 +165,7 @@ class ApAutoConnect(
     }
 
     private companion object {
-        const val TICK_MS = 4_000L
+        const val RECONCILE_MS = 15_000L
         const val HOST_RETRY_MS = 15_000L
         const val JOIN_RETRY_MS = 15_000L
     }

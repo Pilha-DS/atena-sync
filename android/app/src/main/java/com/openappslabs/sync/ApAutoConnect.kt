@@ -20,9 +20,10 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 
 /**
@@ -51,14 +52,15 @@ class ApAutoConnect(
     private var lastHostAttemptAt = 0L
     private var lastSuggestAt = 0L
     private val suggested = LinkedHashMap<String, ApCredentials>()
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     fun start() {
-        job?.cancel()
+        if (job?.isActive == true) return
         job = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 runCatching { tick() }
                     .onFailure { log.debug("AP auto-connect tick failed: {}", it.message) }
-                delay(TICK_MS)
+                withTimeoutOrNull(RECONCILE_MS) { wakeSignal.receive() }
             }
         }
     }
@@ -66,6 +68,10 @@ class ApAutoConnect(
     fun stop() {
         job?.cancel()
         job = null
+    }
+
+    fun wake() {
+        wakeSignal.trySend(Unit)
     }
 
     private fun tick() {
@@ -157,7 +163,7 @@ class ApAutoConnect(
 
     private companion object {
         const val KEY_SUGGESTED = "suggested"
-        const val TICK_MS = 4_000L
+        const val RECONCILE_MS = 15_000L
         const val HOST_RETRY_MS = 15_000L
         const val SUGGEST_RETRY_MS = 15_000L
     }

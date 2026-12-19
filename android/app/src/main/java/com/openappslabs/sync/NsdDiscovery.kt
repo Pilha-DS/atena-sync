@@ -236,6 +236,8 @@ class NsdDiscovery(
             runCatching { nsd.unregisterService(registrationListener) }
             registered = false
         }
+        registrationPending = false
+        discoveryPending = false
     }
 
     companion object {

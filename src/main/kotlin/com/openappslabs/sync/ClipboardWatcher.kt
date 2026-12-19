@@ -27,6 +27,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.imageio.ImageIO
 
 /**
@@ -72,6 +73,7 @@ class ClipboardWatcher(
     private var consumeJob: Job? = null
     private var watchProcess: Process? = null
     private var lastX11Hash = ""
+    private val running = AtomicBoolean(false)
 
     /** Opt-out for the sensitive-content filter; off by default on purpose. */
     private val allowSensitive: Boolean =
@@ -98,6 +100,7 @@ class ClipboardWatcher(
             log.info("clipboard sync inert: no display, or wl-clipboard/xclip missing")
             return
         }
+        if (!running.compareAndSet(false, true)) return
         Files.createDirectories(spool)
         Files.createDirectories(runtimeDir)
         log.info("clipboard sync via {}", backend)
@@ -115,8 +118,11 @@ class ClipboardWatcher(
     }
 
     fun stop() {
+        running.set(false)
         captureJob?.cancel()
+        captureJob = null
         consumeJob?.cancel()
+        consumeJob = null
         runCatching { watchProcess?.destroy() }
         watchProcess = null
     }
@@ -184,7 +190,7 @@ class ClipboardWatcher(
         )
         script.toFile().setExecutable(true)
 
-        while (scope.isActive) {
+        while (scope.isActive && running.get()) {
             try {
                 val process = ProcessBuilder(
                     "wl-paste", "--watch", script.toString(), spool.toString()
@@ -201,13 +207,13 @@ class ClipboardWatcher(
             } catch (error: Throwable) {
                 log.warn("wl-paste --watch failed: {}", error.message)
             }
-            if (!scope.isActive) return
+            if (!scope.isActive || !running.get()) return
             delay(3_000)
         }
     }
 
     private suspend fun pollX11() {
-        while (scope.isActive) {
+        while (scope.isActive && running.get()) {
             runCatching {
                 val bytes = run("xclip", "-selection", "clipboard", "-o")
                 if (bytes.isNotEmpty()) {
@@ -229,7 +235,7 @@ class ClipboardWatcher(
     }
 
     private suspend fun consumeSpool() {
-        while (scope.isActive) {
+        while (scope.isActive && running.get()) {
             runCatching { drainSpool() }
                 .onFailure { log.debug("clipboard spool drain failed: {}", it.message) }
             delay(300)

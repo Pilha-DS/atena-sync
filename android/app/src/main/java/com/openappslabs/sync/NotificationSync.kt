@@ -32,6 +32,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -57,28 +58,49 @@ class NotificationSync(
     private val applier: NotificationApplier?,
     private val config: Config,
     private val scope: CoroutineScope,
-    private val http: HttpClient = defaultClient()
+    http: HttpClient? = null
 ) {
     private val log = LoggerFactory.getLogger(NotificationSync::class.java)
+    private val injectedHttp: HttpClient? = http
+    @Volatile
+    private var ownedHttp: HttpClient? = null
+    @Volatile
+    private var job: Job? = null
+
+    private fun client(): HttpClient {
+        injectedHttp?.let { return it }
+        ownedHttp?.let { return it }
+        return synchronized(this) {
+            ownedHttp ?: defaultClient().also { ownedHttp = it }
+        }
+    }
     private val cursors = HashMap<String, Long>()
 
     /** Hub relay: the only lane when the peer is on another network. */
     @Volatile
     private var relay: RelayClipboard? = null
 
-    fun attachRelay(value: RelayClipboard) {
+    fun attachRelay(value: RelayClipboard?) {
         relay = value
     }
 
     fun start() {
-        if (!config.notificationsEnabled) return
-        scope.launch {
-            while (scope.isActive) {
+        if (!config.notificationsEnabled || job?.isActive == true) return
+        job = scope.launch {
+            while (scope.isActive && job?.isActive == true) {
                 runCatching { pullAll() }
                     .onFailure { log.debug("notification pull failed: {}", it.message) }
                 delay(PULL_INTERVAL_MS)
             }
         }
+    }
+
+    /** Stops the pull loop and releases the HTTP client created here. */
+    fun stop() {
+        job?.cancel()
+        job = null
+        val owned = synchronized(this) { ownedHttp.also { ownedHttp = null } }
+        if (owned != null) runCatching { owned.close() }
     }
 
     fun publishToPeers(item: NotificationItemDto) {
@@ -90,7 +112,7 @@ class NotificationSync(
             for (peer in peers.all()) {
                 val base = peer.baseUrl()
                 runCatching {
-                    http.post("$base/v1/notifications/publish") {
+                    client().post("$base/v1/notifications/publish") {
                         token()
                         contentType(ContentType.Application.Json)
                         setBody(item)
@@ -110,7 +132,7 @@ class NotificationSync(
             val base = peer.baseUrl()
             val since = cursors[peer.deviceId] ?: 0L
             val response = runCatching {
-                http.get("$base/v1/notifications") {
+                client().get("$base/v1/notifications") {
                     token()
                     parameter("since", since)
                     parameter("limit", 100)

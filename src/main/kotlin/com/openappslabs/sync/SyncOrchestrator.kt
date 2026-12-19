@@ -64,7 +64,9 @@ class SyncOrchestrator(
     /** Heavy outbox drained when an unmetered lane wins. */
     private val heavyQueue: HeavyTransferQueue? = null,
     /** Keeps the old hub bridge for the legacy streams; the new path ignores it. */
-    private val legacyHub: Boolean = true
+    private val legacyHub: Boolean = true,
+    /** Runtime gate owned by the legacy_hub module. */
+    private val legacyHubActive: () -> Boolean = { legacyHub }
 ) {
     fun activity(): SyncActivity = activity
     private val log = LoggerFactory.getLogger(SyncOrchestrator::class.java)
@@ -382,7 +384,7 @@ class SyncOrchestrator(
             connections.reportAttempt(link)
             val ok = when (link.kind) {
                 LinkKind.LAN, LinkKind.AP -> syncAllStreamsWithLocal(link)
-                LinkKind.HUB_WIFI, LinkKind.HUB_CELLULAR -> if (legacyHub) syncAllStreamsWithHub(link) else false
+                LinkKind.HUB_WIFI, LinkKind.HUB_CELLULAR -> if (legacyHubActive()) syncAllStreamsWithHub(link) else false
                 LinkKind.WIFI_DIRECT, LinkKind.BLUETOOTH -> false
             }
             if (ok) return

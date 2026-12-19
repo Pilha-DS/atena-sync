@@ -671,6 +671,7 @@ Contrato do **bus universal** (instances/markers/eventos/messaging): ver
 | `GET /health` | não | daemon vivo |
 | `GET /` | só loopback | página HTML de fallback |
 | `GET /v1/status` | loopback livre; LAN com Bearer | mesmo conteúdo em JSON |
+| `GET /v1/modules` | loopback livre | estado dos módulos voláteis (`state`, `policy`, `reason`, `holds`, `activations`, `lastError`) |
 | `GET /v1/setup` | só loopback | token + URL |
 | `GET /v1/sync-history` | loopback livre; LAN com Bearer | histórico curto de syncs |
 | `PUT /v1/token` | só loopback | definir token compartilhado |
@@ -698,6 +699,29 @@ Contrato do **bus universal** (instances/markers/eventos/messaging): ver
 | `POST /v1/bus/send` `/broadcast` | Bearer, só loopback | envio opaco |
 | `GET /v1/bus/inbox` `POST /ack` | Bearer, só loopback | subscribe/pull |
 | `POST /v1/bus/deliver` | Bearer | entrega peer→peer na LAN |
+
+## Módulos voláteis (sob demanda)
+
+O núcleo (SQLite, blobs, rotas HTTP, streams) sobe sempre; watchers, sockets e
+clientes de rede viram módulos coordenados pelo `ModuleSupervisor`. Eles param
+quando ficam ociosos e voltam na demanda, sem perder o estado persistente:
+
+| Módulo | Política | Quando roda |
+| --- | --- | --- |
+| `legacy_agenda_import` | `one_shot` | uma vez no boot |
+| `clipboard` | `on_demand` | pedido local, peer disponível ou hub configurado; para após 30 s sem uso (5 s em `STANDBY` antes) |
+| `notifications` | `on_demand` | mesmo ciclo do clipboard |
+| `screenshots` (Android) | `on_demand` | permissão/pedido local |
+| `mdns` | `on_config` | discovery ligado e transporte `lan` ativo |
+| `ap_auto` | `on_config` | `ap_auto_connect` ligado, papel AP efetivo e peer pareado |
+| `hub` | `on_config` | URL e token do hub configurados |
+| `legacy_hub` | `on_config` | `ATENA_SYNC_LEGACY_HUB=1` |
+
+`GET /v1/modules` (e `modules` em `GET /v1/status`) mostra o estado atual. O
+monitor só acorda por transição, demanda de API, mudança de configuração ou
+peer; sem nada ativo ele fica suspenso em vez de fazer polling. Requisições em
+andamento contam como `inFlight` e impedem o stop; falhas de um módulo ficam
+isoladas com backoff e `lastError`, sem derrubar o core.
 
 ## Rede privada (SSID único, sem digitar senha)
 

@@ -24,13 +24,19 @@ import com.openappslabs.atena.sdk.selection.SelectorSnapshot
 import com.openappslabs.atena.sdk.selection.TransportSelector
 import com.openappslabs.atena.sdk.selection.TransportWeights
 import com.openappslabs.atena.sdk.transport.RemotePeerTransport
+import com.openappslabs.sync.runtime.ActivationPolicy
+import com.openappslabs.sync.runtime.CallbackModule
+import com.openappslabs.sync.runtime.DemandSource
+import com.openappslabs.sync.runtime.ModuleSupervisor
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.slf4j.LoggerFactory
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 fun main(args: Array<String>) {
@@ -98,24 +104,9 @@ fun main(args: Array<String>) {
     // loop. This path never touches the hub — it is the zero-cost lane.
     val activity = SyncActivity()
     val appStreamStore = AppStreamStore(database, config.maxSnapshotBytes) { database.deviceId() }
-    // Remote P2P is only a candidate when the hub is configured: it is the
-    // rendezvous point and the relay of last resort.
-    val hubRendezvous = run {
-        val url = database.hubUrl()
-        val token = database.hubToken()
-        if (url.isNullOrBlank() || token.isNullOrBlank()) null
-        else HubRendezvousClient(baseUrl = url, token = { database.hubToken().orEmpty() })
-    }
-    val remoteTransport = hubRendezvous?.let { hub ->
-        RemotePeerTransport(
-            hub = hub,
-            selfDeviceId = database.deviceId(),
-            token = { database.authToken() },
-            endpointOf = { deviceId ->
-                peers.get(deviceId)?.baseUrl()
-            }
-        )
-    }
+    // Remote P2P is only created when the hub module activates: without a
+    // configured hub there is no rendezvous client and no remote peer lane.
+    val remoteTransportRef = AtomicReference<AppTransport?>(null)
     val networkPolicy = com.openappslabs.atena.sdk.network.NetworkPolicy(
         allowMobileData = config.allowMobileData,
         allowMetered = config.allowMetered,
@@ -129,10 +120,10 @@ fun main(args: Array<String>) {
     val appReplication = AppReplication(
         peers = peers,
         store = appStreamStore,
-        transports = listOfNotNull(
+        transports = listOf(
             LanAppTransport(remote) { database.authToken() },
             ApAppTransport(remote) { database.authToken() },
-            remoteTransport
+            DynamicAppTransport("p2p_remote") { remoteTransportRef.get() }
         ),
         activity = activity,
         networkGate = replicationNetworkGate
@@ -215,6 +206,8 @@ fun main(args: Array<String>) {
         scope = scope
     )
     val remoteInstances = RemoteInstanceClient(database, instances, scope)
+    lateinit var supervisor: ModuleSupervisor
+    lateinit var apAuto: ApAutoConnect
     peers.listener = object : PeerListener {
         override fun onPeerConnected(peer: DiscoveredPeer) {
             events.emitDevice(
@@ -229,10 +222,21 @@ fun main(args: Array<String>) {
                 )
             )
             remoteInstances.refreshAsync(peer)
+            // The peer is a destination: wake capture/discovery modules and
+            // let the AP loop reconcile immediately.
+            supervisor.hold("clipboard", "peer:${peer.deviceId}", DemandSource.PEER_AVAILABLE)
+            supervisor.hold("notifications", "peer:${peer.deviceId}", DemandSource.PEER_AVAILABLE)
+            supervisor.signal(DemandSource.PEER_AVAILABLE)
+            supervisor.refresh()
+            apAuto.wake()
         }
 
         override fun onPeerDisconnected(peer: DiscoveredPeer) {
             instances.clearRemote(peer.deviceId)
+            supervisor.release("clipboard", "peer:${peer.deviceId}")
+            supervisor.release("notifications", "peer:${peer.deviceId}")
+            supervisor.signal(DemandSource.PEER_LOST)
+            apAuto.wake()
             events.emitDevice(
                 BusEventTypes.DEVICE_DISCONNECTED,
                 DeviceDto(
@@ -287,13 +291,14 @@ fun main(args: Array<String>) {
         hubAppReplication = hubAppReplication,
         gate = gate,
         heavyQueue = heavyQueue,
-        legacyHub = config.legacyHub
+        legacyHub = config.legacyHub,
+        legacyHubActive = { supervisor.isEnabled("legacy_hub") }
     )
     // The legacy relay replica is not read by the stream path, so a row that
     // only lives there must enter the stream before the peers converge.
-    LegacyAgendaImport(database, appStreamStore).runOnce()
-    orchestrator.start()
-    val apAuto = ApAutoConnect(
+    val legacyImport = LegacyAgendaImport(database, appStreamStore)
+    legacyImport.runOnce()
+    apAuto = ApAutoConnect(
         database = database,
         policy = policy,
         apManager = apManager,
@@ -302,66 +307,209 @@ fun main(args: Array<String>) {
         scope = scope,
         ownDeviceId = { database.deviceId() }
     )
-    apAuto.start()
 
-    // Presence + relay inbox: the daemon's half of remote P2P.
-    val remoteAgent = RemotePeerAgent(
-        database = database,
-        peers = peers,
-        connections = connections,
-        remote = remote,
-        gate = gate,
-        scope = scope,
-        deviceName = config.deviceName,
-        identity = {
-            RemotePeerAgent.AgentIdentity(
-                lanHost = lanIpv4Host().orEmpty(),
-                lanPort = config.lanPort,
-                apRole = runCatching { apManager.status().role }.getOrDefault(ApManager.ROLE_NONE)
-            )
-        },
-        inboxPollMs = config.inboxPollMs,
-        inboxWebSocket = config.inboxWebSocket
-    )
-    remoteAgent.start()
+    // Hub module owns the volatile remote P2P resources: hub client, presence
+    // agent, relay and the remote app-stream lane. Without a configured hub
+    // none of them exist; removing the hub stops and closes them.
+    var remoteAgentRef: RemotePeerAgent? = null
+    var relayClipboardRef: RelayClipboard? = null
+    var transportHubRef: HubRendezvousClient? = null
+    var mdnsRef: MdnsDiscovery? = null
+    var clipboardMaintenanceDone = false
+    var notificationMaintenanceDone = false
 
-    // Clipboard and notifications over the relay: the direct lane needs the
-    // peer's address to answer, and two devices on different networks have no
-    // route to each other. The agent owns the hub client, so the relay is
-    // wired after it exists.
-    val relayClipboard = RelayClipboard(
-        database = database,
-        peers = peers,
-        clipboard = clipboardService,
-        notifications = notificationService,
-        blobs = blobStore,
-        clipboardApplier = clipboardWatcher,
-        notificationApplier = notificationWatcher,
-        config = config,
-        scope = scope,
-        hub = { remoteAgent.hubClient() },
-        metered = { gate.facts().let { it.cellular || it.metered } },
-        state = transferState
-    )
-    remoteAgent.attachRelay(relayClipboard)
-    clipboardSync.attachRelay(relayClipboard)
-    notificationSync.attachRelay(relayClipboard)
-    relayClipboard.start()
+    fun hubConfigured(): Boolean =
+        !database.hubUrl().isNullOrBlank() && !database.hubToken().isNullOrBlank()
 
-    val mdns = if (config.disableMdns) {
-        null
-    } else {
-        MdnsDiscovery(
-            deviceId = database.deviceId(),
-            deviceName = config.deviceName,
-            lanPort = config.lanPort,
-            peers = peers,
-            connections = connections,
-            onDiscovered = { peer ->
-                lanPresence.remember(peer.deviceId, peer.host, peer.port, peer.deviceName)
-            }
-        ).also { it.start() }
+    fun hasPairedPeer(): Boolean {
+        val own = database.deviceId()
+        return database.pairedDeviceIds().any { it.isNotBlank() && it != own }
     }
+
+    val legacyAgendaModule = CallbackModule(
+        id = "legacy_agenda_import",
+        policy = ActivationPolicy.OneShot { true },
+        startAction = { legacyImport.runOnce() },
+        stopAction = {}
+    )
+    val clipboardModule = CallbackModule(
+        id = "clipboard",
+        policy = ActivationPolicy.OnDemand(
+            enabled = { config.clipboardEnabled }
+        ),
+        startAction = {
+            if (!clipboardMaintenanceDone) {
+                clipboardService.trimHistory()
+                blobStore.collect(
+                    referenced = clipboardService.referencedBlobIds() + appStreamStore.referencedBlobHashes()
+                )
+                clipboardMaintenanceDone = true
+            }
+            clipboardWatcher.start()
+            clipboardSync.start()
+        },
+        stopAction = {
+            clipboardWatcher.stop()
+            clipboardSync.stop()
+        }
+    )
+    val notificationsModule = CallbackModule(
+        id = "notifications",
+        policy = ActivationPolicy.OnDemand(
+            enabled = { config.notificationsEnabled }
+        ),
+        startAction = {
+            if (!notificationMaintenanceDone) {
+                notificationService.trimHistory()
+                notificationMaintenanceDone = true
+            }
+            notificationWatcher.start()
+            notificationSync.start()
+        },
+        stopAction = {
+            notificationWatcher.stop()
+            notificationSync.stop()
+        }
+    )
+    val mdnsModule = CallbackModule(
+        id = "mdns",
+        policy = ActivationPolicy.OnConfig {
+            !config.disableMdns && policy.isEnabled(TransportPolicy.ID_LAN)
+        },
+        startAction = {
+            if (mdnsRef == null) {
+                val discovery = MdnsDiscovery(
+                    deviceId = database.deviceId(),
+                    deviceName = config.deviceName,
+                    lanPort = config.lanPort,
+                    peers = peers,
+                    connections = connections,
+                    onDiscovered = { peer ->
+                        lanPresence.remember(peer.deviceId, peer.host, peer.port, peer.deviceName)
+                    }
+                )
+                mdnsRef = discovery
+                discovery.start()
+            }
+        },
+        stopAction = {
+            runCatching { mdnsRef?.close() }
+            mdnsRef = null
+        }
+    )
+    val apAutoModule = CallbackModule(
+        id = "ap_auto",
+        policy = ActivationPolicy.OnConfig {
+            database.apAutoConnect() &&
+                policy.apEffectiveRole() != null &&
+                hasPairedPeer()
+        },
+        startAction = { apAuto.start() },
+        stopAction = { apAuto.stop() }
+    )
+    val hubModule = CallbackModule(
+        id = "hub",
+        policy = ActivationPolicy.OnConfig { hubConfigured() },
+        startAction = {
+            val url = database.hubUrl().orEmpty()
+            val token = database.hubToken().orEmpty()
+            if (url.isNotBlank() && token.isNotBlank()) {
+                val agent = RemotePeerAgent(
+                    database = database,
+                    peers = peers,
+                    connections = connections,
+                    remote = remote,
+                    gate = gate,
+                    scope = scope,
+                    deviceName = config.deviceName,
+                    identity = {
+                        RemotePeerAgent.AgentIdentity(
+                            lanHost = lanIpv4Host().orEmpty(),
+                            lanPort = config.lanPort,
+                            apRole = runCatching { apManager.status().role }.getOrDefault(ApManager.ROLE_NONE)
+                        )
+                    },
+                    inboxPollMs = config.inboxPollMs,
+                    inboxWebSocket = config.inboxWebSocket
+                )
+                val relay = RelayClipboard(
+                    database = database,
+                    peers = peers,
+                    clipboard = clipboardService,
+                    notifications = notificationService,
+                    blobs = blobStore,
+                    clipboardApplier = clipboardWatcher,
+                    notificationApplier = notificationWatcher,
+                    config = config,
+                    scope = scope,
+                    hub = { agent.hubClient() },
+                    metered = { gate.facts().let { it.cellular || it.metered } },
+                    state = transferState
+                )
+                val transportHub = HubRendezvousClient(
+                    baseUrl = url,
+                    token = { database.hubToken().orEmpty() }
+                )
+                val remoteTransport = RemotePeerTransport(
+                    hub = transportHub,
+                    selfDeviceId = database.deviceId(),
+                    token = { database.authToken() },
+                    endpointOf = { deviceId -> peers.get(deviceId)?.baseUrl() }
+                )
+                remoteAgentRef = agent
+                relayClipboardRef = relay
+                transportHubRef = transportHub
+                remoteTransportRef.set(remoteTransport)
+                agent.attachRelay(relay)
+                clipboardSync.attachRelay(relay)
+                notificationSync.attachRelay(relay)
+                agent.start()
+                relay.start()
+                supervisor.hold("clipboard", "hub", DemandSource.HUB_CONFIG_CHANGED)
+                supervisor.hold("notifications", "hub", DemandSource.HUB_CONFIG_CHANGED)
+            }
+        },
+        stopAction = {
+            supervisor.release("clipboard", "hub")
+            supervisor.release("notifications", "hub")
+            clipboardSync.attachRelay(null)
+            notificationSync.attachRelay(null)
+            runCatching { relayClipboardRef?.stop() }
+            runCatching { remoteAgentRef?.stop() }
+            runCatching {
+                (remoteTransportRef.getAndSet(null) as? RemotePeerTransport)?.close()
+            }
+            runCatching { transportHubRef?.close() }
+            relayClipboardRef = null
+            remoteAgentRef = null
+            transportHubRef = null
+        }
+    )
+    val legacyHubModule = CallbackModule(
+        id = "legacy_hub",
+        policy = ActivationPolicy.OnConfig { config.legacyHub },
+        startAction = {},
+        stopAction = {}
+    )
+
+    val modules = ModuleSupervisor(
+        scope = scope,
+        modules = listOf(
+            legacyAgendaModule,
+            clipboardModule,
+            notificationsModule,
+            mdnsModule,
+            apAutoModule,
+            hubModule,
+            legacyHubModule
+        )
+    )
+    supervisor = modules
+
+    // The legacy relay replica is already imported above so the first
+    // convergence sees it; the supervisor starts the remaining modules.
+    modules.start()
+    orchestrator.start()
 
     val loopback = embeddedServer(Netty, port = config.loopbackPort, host = "127.0.0.1") {
         configureSyncApi(
@@ -388,8 +536,9 @@ fun main(args: Array<String>) {
             onNotificationPublished = { item -> notificationSync.publishToPeers(item) },
             gate = gate,
             heavyQueue = heavyQueue,
-            onHubChanged = { remoteAgent.reload() },
-            syncSecurity = syncSecurity
+            onHubChanged = { modules.restart("hub", DemandSource.HUB_CONFIG_CHANGED) },
+            syncSecurity = syncSecurity,
+            modules = modules
         )
     }
 
@@ -418,19 +567,18 @@ fun main(args: Array<String>) {
             onNotificationPublished = { item -> notificationSync.publishToPeers(item) },
             gate = gate,
             heavyQueue = heavyQueue,
-            syncSecurity = syncSecurity
+            syncSecurity = syncSecurity,
+            modules = modules
         )
     }
 
     Runtime.getRuntime().addShutdownHook(thread(start = false) {
         log.info("shutting down")
-        apAuto.stop()
+        runBlocking {
+            runCatching { modules.shutdown() }
+                .onFailure { log.debug("module shutdown failed: {}", it.message) }
+        }
         orchestrator.stop()
-        remoteAgent.stop()
-        relayClipboard.stop()
-        clipboardWatcher.stop()
-        notificationWatcher.stop()
-        mdns?.close()
         lanPresence.close()
         apPeers.close()
         peerProbe.close()
@@ -442,22 +590,6 @@ fun main(args: Array<String>) {
 
     loopback.start(wait = false)
     lan.start(wait = false)
-
-    if (config.clipboardEnabled) {
-        // Aplica o limite de histórico já no boot; depois disso o GC de blobs
-        // pode apagar os payloads que ficaram sem referência.
-        clipboardService.trimHistory()
-        blobStore.collect(
-            referenced = clipboardService.referencedBlobIds() + appStreamStore.referencedBlobHashes()
-        )
-        clipboardWatcher.start()
-        clipboardSync.start()
-    }
-    if (config.notificationsEnabled) {
-        notificationService.trimHistory()
-        notificationWatcher.start()
-        notificationSync.start()
-    }
 
     log.info(
         """

@@ -22,7 +22,8 @@ fun buildStatusResponse(
     connections: ConnectionManager,
     peers: PeerRegistry,
     config: Config,
-    networkKind: () -> NetworkKind
+    networkKind: () -> NetworkKind,
+    modules: com.openappslabs.sync.runtime.ModuleSupervisor? = null
 ): StatusResponse {
     val network = networkKind()
     val hubUrl = database.hubUrl().orEmpty()
@@ -64,6 +65,7 @@ fun buildStatusResponse(
         replicas = database.replicaCounts(),
         transports = connections.policy().toDtoList(connections, hubConfigured, network),
         network = network.name.lowercase(),
+        modules = modules?.statuses() ?: emptyList(),
         serverTime = System.currentTimeMillis()
     )
 }

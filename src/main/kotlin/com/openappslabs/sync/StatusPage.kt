@@ -61,6 +61,31 @@ object StatusPage {
             """.trimIndent()
         }
 
+        val moduleRows = if (status.modules.isEmpty()) {
+            "<p class=\"muted\">Nenhum módulo registrado.</p>"
+        } else {
+            status.modules.joinToString("") { module ->
+                val stateClass = when (module.state) {
+                    "ACTIVE" -> "ok"
+                    "FAILED" -> "error"
+                    "STANDBY", "WAITING", "STARTING" -> "warn"
+                    else -> "muted"
+                }
+                val detail = buildString {
+                    append(esc(module.state))
+                    if (module.reason.isNotBlank()) append(" · ").append(esc(module.reason))
+                    if (module.activations > 0) append(" · ").append(module.activations).append("x")
+                    if (module.lastError.isNotBlank()) append(" · ").append(esc(module.lastError))
+                }
+                """
+                <div class="row">
+                  <strong>${esc(module.id)}</strong>
+                  <span class="$stateClass">$detail</span>
+                </div>
+                """.trimIndent()
+            }
+        }
+
         return """
         <!DOCTYPE html>
         <html lang="pt-BR">
@@ -119,6 +144,9 @@ object StatusPage {
 
             <h2>Streams</h2>
             <div class="card">$streams</div>
+
+            <h2>Módulos</h2>
+            <div class="card">$moduleRows</div>
 
             <p class="muted" style="margin-top:24px">Loopback ${status.loopbackPort} · LAN ${status.lanPort}</p>
           </main>

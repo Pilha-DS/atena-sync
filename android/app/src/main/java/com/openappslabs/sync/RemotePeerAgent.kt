@@ -112,6 +112,7 @@ class RemotePeerAgent(
         job = null
         client?.close()
         client = null
+        removeRemoteLinks()
     }
 
     /** Probe used by tests: one round of presence + inbox without waiting. */

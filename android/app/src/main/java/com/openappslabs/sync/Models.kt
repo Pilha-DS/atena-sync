@@ -16,6 +16,8 @@
 
 package com.openappslabs.sync
 
+import com.openappslabs.sync.runtime.ModuleStatusDto
+
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -384,6 +386,7 @@ data class StatusResponse(
     val replicas: ReplicaCounts = ReplicaCounts(),
     val transports: List<TransportDto> = emptyList(),
     val network: String = "unknown",
+    val modules: List<ModuleStatusDto> = emptyList(),
     val serverTime: Long = 0L
 )
 
